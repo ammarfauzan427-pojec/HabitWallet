@@ -2,6 +2,11 @@
  * Komponen Quick-Log Modal — input transaksi cepat (< 5 detik)
  * Data disimpan langsung ke SQLite lokal terlebih dahulu dengan is_synced = false
  * (Aturan AGENTS.md: Offline-first, tulis lokal dulu, baru sinkronisasi saat online)
+ * 
+ * Fitur AI Quick-Log Parser:
+ * - Input teks natural bahasa Indonesia (contoh: "beli kopi 25rb")
+ * - Parsing via Supabase Edge Function (server-side, API key tidak ada di klien)
+ * - Fallback otomatis ke input manual jika offline
  */
 
 import {
@@ -14,8 +19,10 @@ import {
   Pressable,
   ActivityIndicator,
   Platform,
+  Alert,
 } from 'react-native';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+import NetInfo from '@react-native-community/netinfo';
 import {
   createTransactionLocal,
   getWalletsLocal,
@@ -23,6 +30,7 @@ import {
 } from '@/db/local/database';
 import { TransactionType, LocalWallet } from '@/types/database';
 import { toCents, fromCents, formatIDR, isValidAmount } from '@/utils/money';
+import { supabase } from '@/db/supabase/client';
 
 type QuickLogModalProps = {
   visible: boolean;
@@ -63,10 +71,23 @@ export function QuickLogModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Muat daftar dompet saat modal dibuka
-  React.useEffect(() => {
+  // AI input fields
+  const [aiText, setAiText] = useState('');
+  const [aiParsing, setAiParsing] = useState(false);
+  const [aiResult, setAiResult] = useState<{
+    type: string;
+    amount: number;
+    category: string;
+    suggested_wallet: string;
+    note: string;
+  } | null>(null);
+  const [isOnline, setIsOnline] = useState(true);
+
+  // Muat daftar dompet dan status koneksi saat modal dibuka
+  useEffect(() => {
     if (visible) {
       loadWallets();
+      checkConnection();
     }
   }, [visible, userId]);
 
@@ -75,6 +96,67 @@ export function QuickLogModal({
     setWallets(userWallets);
     if (userWallets.length > 0 && !selectedWallet) {
       setSelectedWallet(userWallets[0]);
+    }
+  };
+
+  const checkConnection = async () => {
+    const state = await NetInfo.fetch();
+    setIsOnline(state.isConnected ?? true);
+  };
+
+  // AI Parse via Edge Function (server-side)
+  const handleAiParse = async () => {
+    if (!aiText.trim()) {
+      setError('Masukkan teks terlebih dahulu');
+      return;
+    }
+    if (!isOnline) {
+      setError('Mode offline — gunakan input manual');
+      return;
+    }
+
+    setAiParsing(true);
+    setError(null);
+
+    try {
+      const { data, error: fnError } = await supabase.functions.invoke(
+        'parse-quick-log',
+        {
+          body: { text: aiText.trim(), userId },
+        }
+      );
+
+      if (fnError) throw fnError;
+
+      if (data?.success && data?.data) {
+        const parsed = data.data;
+        setType(
+          parsed.type === 'income' ? 'income' : 'expense'
+        );
+        setAmount(parsed.amount.toString());
+        setCategory(parsed.category || 'Lainnya');
+        setDescription(parsed.note || aiText);
+
+        // Pilih dompet yang disarankan jika ada
+        if (parsed.suggested_wallet && wallets.length > 0) {
+          const matched = wallets.find(
+            (w) => w.name === parsed.suggested_wallet
+          );
+          if (matched) {
+            setSelectedWallet(matched);
+          }
+        }
+
+        setAiResult(parsed);
+        setAiText(''); // Bersihkan input AI setelah parsing
+      } else {
+        setError('Gagal mem-parsing teks');
+      }
+    } catch (err) {
+      setError('Gagal menghubungi layanan AI');
+      console.error('[AI Parse] Error:', err);
+    } finally {
+      setAiParsing(false);
     }
   };
 
@@ -121,6 +203,8 @@ export function QuickLogModal({
       setAmount('');
       setCategory('');
       setDescription('');
+      setAiText('');
+      setAiResult(null);
       setSaving(false);
 
       onTransactionSaved();
@@ -152,6 +236,52 @@ export function QuickLogModal({
                 <Text style={styles.closeText}>✕</Text>
               </TouchableOpacity>
             </View>
+
+            {/* === AI Quick-Log Input === */}
+            <View style={styles.aiSection}>
+              <Text style={styles.aiSectionTitle}>Input Cepat (AI)</Text>
+              <TextInput
+                style={styles.aiInput}
+                value={aiText}
+                onChangeText={setAiText}
+                placeholder="Contoh: beli kopi 25rb"
+                autoCapitalize="sentences"
+              />
+              <TouchableOpacity
+                style={[
+                  styles.aiParseButton,
+                  aiParsing && styles.buttonDisabled,
+                  !isOnline && styles.buttonDisabled,
+                ]}
+                onPress={handleAiParse}
+                disabled={aiParsing || !isOnline || !aiText.trim()}
+              >
+                {aiParsing ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.aiParseText}>
+                    {isOnline ? 'AI Parse' : 'Offline'}
+                  </Text>
+                )}
+              </TouchableOpacity>
+              {!isOnline && (
+                <Text style={styles.aiOfflineHint}>
+                  Mode offline — input manual masih tersedia
+                </Text>
+              )}
+              {aiResult && (
+                <View style={styles.aiResultBox}>
+                  <Text style={styles.aiResultLabel}>Hasil Parsing:</Text>
+                  <Text style={styles.aiResultText}>
+                    {aiResult.type === 'income' ? '+' : '-'}{formatIDR(aiResult.amount)} •
+                    {aiResult.category} • {aiResult.note}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            {/* === Manual Input === */}
+            <View style={styles.dividerWithText}>Input Manual</View>
 
             {/* Jenis Transaksi */}
             <View style={styles.section}>
@@ -283,9 +413,6 @@ export function QuickLogModal({
   );
 }
 
-// Need React import for useEffect
-import React from 'react';
-
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
@@ -295,13 +422,13 @@ const styles = StyleSheet.create({
   },
   modalContainer: {
     margin: 24,
-    maxHeight: Platform.OS === 'ios' ? 700 : 850,
+    maxHeight: Platform.OS === 'ios' ? 850 : 950,
   },
   modalContent: {
     backgroundColor: '#FFFFFF',
     borderRadius: 20,
     padding: 24,
-    maxHeight: Platform.OS === 'ios' ? 650 : 800,
+    maxHeight: Platform.OS === 'ios' ? 800 : 900,
   },
   header: {
     flexDirection: 'row',
@@ -321,6 +448,75 @@ const styles = StyleSheet.create({
     fontSize: 20,
     color: '#6B7280',
   },
+  // AI Section
+  aiSection: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 20,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+  },
+  aiSectionTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1E40AF',
+    marginBottom: 10,
+  },
+  aiInput: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    borderRadius: 8,
+    padding: 12,
+    fontSize: 14,
+    color: '#111827',
+    marginBottom: 10,
+  },
+  aiParseButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#2563EB',
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    alignSelf: 'flex-start',
+  },
+  aiParseText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  aiOfflineHint: {
+    fontSize: 11,
+    color: '#DC2626',
+    marginTop: 6,
+  },
+  aiResultBox: {
+    backgroundColor: '#D1FAE5',
+    borderRadius: 8,
+    padding: 10,
+    marginTop: 10,
+  },
+  aiResultLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#047857',
+    marginBottom: 4,
+  },
+  aiResultText: {
+    fontSize: 13,
+    color: '#065f46',
+  },
+  // Divider
+  dividerWithText: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 16,
+    marginTop: 4,
+  },
+  // Manual section (reusing existing styles)
   section: {
     marginBottom: 16,
   },
