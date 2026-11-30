@@ -1,49 +1,35 @@
 /**
  * App.tsx — Entry point HabitWallet
- * Tahap 2: Dasbor + Quick-Log (UI wireframe & alur layar utama)
- *
- * Catatan: Untuk pengembangan Tahap 2, digunakan user ID default (dev).
- * Integrasi Supabase Auth akan dilakukan di tahap berikutnya.
+ * Mengelola alur: Auth → Onboarding → Dashboard
+ * Tahap 2+: Autentikasi, Onboarding, Dompet, Quick-Log
  */
 
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState } from 'react';
+import { useState, useEffect } from 'react';
 import { SafeAreaView } from 'react-native';
+import { AuthProvider, useAuth } from './src/features/auth/AuthProvider';
+import { LoginScreen } from './src/features/auth/LoginScreen';
+import { OnboardingScreen } from './src/features/auth/OnboardingScreen';
 import { DashboardScreen } from './src/features/dashboard/DashboardScreen';
-import { initLocalDatabase, createUserLocal, getUserLocal, getLocalDatabase } from './src/db/local/database';
+import { WalletListScreen } from './src/features/wallets/WalletListScreen';
+import { WalletTransferScreen } from './src/features/wallets/WalletTransferScreen';
+import { initLocalDatabase } from './src/db/local/database';
 
-// User ID default untuk pengembangan (akan diganti dengan Supabase Auth di tahap selanjutnya)
-const DEV_USER_ID = '00000000-0000-0000-0000-000000000001';
+type RootScreen = 'loading' | 'auth' | 'onboarding' | 'dashboard' | 'wallets' | 'transfer';
 
 export default function App() {
-  const [userId, setUserId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [screen, setScreen] = useState<RootScreen>('loading');
+  const [initialized, setInitialized] = useState(false);
 
   useEffect(() => {
     async function bootstrap() {
-      // Inisialisasi SQLite lokal dengan skema lengkap
       await initLocalDatabase();
-
-      // Buat atau ambil user default
-      let user = getUserLocal(DEV_USER_ID);
-      if (!user) {
-        createUserLocal({
-          id: DEV_USER_ID,
-          email: 'dev@habitwallet.local',
-          full_name: 'Pengembang',
-          avatar_url: null,
-          is_synced: 0,
-        });
-      }
-
-      setUserId(DEV_USER_ID);
-      setLoading(false);
+      setInitialized(true);
     }
-
     bootstrap();
   }, []);
 
-  if (loading || !userId) {
+  if (!initialized) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
         <StatusBar />
@@ -52,9 +38,62 @@ export default function App() {
   }
 
   return (
-    <SafeAreaView style={{ flex: 1 }}>
-      <StatusBar />
-      <DashboardScreen userId={userId} />
-    </SafeAreaView>
+    <AuthProvider>
+      <RootNavigator screen={screen} setScreen={setScreen} />
+    </AuthProvider>
   );
+}
+
+function RootNavigator({
+  screen,
+  setScreen,
+}: {
+  screen: RootScreen;
+  setScreen: (s: RootScreen) => void;
+}) {
+  const { userId, mode, loading, isAuthenticated } = useAuth();
+  const [hasOnboarded, setHasOnboarded] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (loading) return;
+    if (!userId) return;
+
+    // Cek apakah sudah onboarding (cek apakah ada dompet di SQLite)
+    // Untuk tahap ini, gunakan flag sederhana
+    setHasOnboarded(true);
+  }, [loading, userId]);
+
+  if (loading || !userId || hasOnboarded === null) {
+    return (
+      <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
+        <StatusBar />
+      </SafeAreaView>
+    );
+  }
+
+  if (!isAuthenticated && mode === 'guest') {
+    // Mode tamu — lanjut langsung ke onboarding atau dashboard
+    if (screen === 'loading') {
+      setScreen('onboarding');
+    }
+  } else if (isAuthenticated) {
+    if (screen === 'loading') {
+      setScreen('onboarding');
+    }
+  }
+
+  switch (screen) {
+    case 'auth':
+      return <LoginScreen />;
+    case 'onboarding':
+      return <OnboardingScreen onComplete={(uid) => setScreen('dashboard')} />;
+    case 'dashboard':
+      return <DashboardScreen userId={userId} />;
+    case 'wallets':
+      return <WalletListScreen userId={userId} />;
+    case 'transfer':
+      return <WalletTransferScreen userId={userId} />;
+    default:
+      return <LoginScreen />;
+  }
 }
