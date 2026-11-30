@@ -8,7 +8,8 @@
  * - "gajian 3jt" → income, 3000000, Gaji
  * - "makan siang 50k" → expense, 50000, Makanan
  * 
- * API Key disimpan di sisi server (SUPABASE edge function env), JANGAN di kode klien.
+ * API Key disimpan di sisi server (SUPABASE edge function env via GROQ_API_KEY), JANGAN di kode klien.
+ * Provider: GroqCloud (https://api.groq.com/openai/v1/chat/completions)
  */
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
@@ -35,23 +36,24 @@ serve(async (req) => {
       );
     }
 
-    const openAIKey = Deno.env.get('OPENAI_API_KEY');
-    if (!openAIKey) {
+    const groqApiKey = Deno.env.get('GROQ_API_KEY');
+    if (!groqApiKey) {
       return new Response(
-        JSON.stringify({ error: 'OPENAI_API_KEY tidak dikonfigurasi di server' }),
+        JSON.stringify({ error: 'GROQ_API_KEY tidak dikonfigurasi di server' }),
         { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 
-    // Panggil OpenAI API untuk parsing
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    // Panggil GroqCloud API untuk parsing (kompatibel OpenAI format)
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${openAIKey}`,
+        'Authorization': `Bearer ${groqApiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'gpt-3.5-turbo',
+        model: 'llama-3.3-70b-versatile',
+        response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
@@ -97,7 +99,7 @@ Hanya kembalikan JSON, tanpa teks lain.`,
     const data = await response.json();
     const content = data.choices?.[0]?.message?.content?.trim() || '';
 
-    // Parse JSON dari respons AI
+    // Parse JSON dari respons AI (Groq dengan response_format json_object langsung mengembalikan JSON)
     let parsed: any;
     try {
       parsed = JSON.parse(content);
@@ -120,6 +122,7 @@ Hanya kembalikan JSON, tanpa teks lain.`,
       note: parsed.note || text,
       source_text: text,
       parsed_by: 'ai',
+      provider: 'groqcloud',
       parsed_at: new Date().toISOString(),
     };
 
