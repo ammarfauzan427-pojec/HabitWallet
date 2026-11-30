@@ -23,7 +23,8 @@
     },
     "plugins": [
       "expo-secure-store",
-      "@react-native-community/netinfo"
+      "@react-native-community/netinfo",
+      "expo-notifications"
     ]
   }
 }
