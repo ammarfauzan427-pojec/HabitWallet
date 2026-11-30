@@ -19,17 +19,13 @@ import {
   Pressable,
   ActivityIndicator,
   Platform,
-  Alert,
 } from 'react-native';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import NetInfo from '@react-native-community/netinfo';
-import {
-  createTransactionLocal,
-  getWalletsLocal,
-  addToOutbox,
-} from '@/db/local/database';
+import { createTransactionLocal, getWalletsLocal } from '@/db/local/database';
 import { TransactionType, LocalWallet } from '@/types/database';
-import { toCents, fromCents, formatIDR, isValidAmount } from '@/utils/money';
+import { toCents, formatIDR, isValidAmount } from '@/utils/money';
+import { createId } from '@/utils/id';
 import { supabase, isSupabaseConfigured } from '@/db/supabase/client';
 
 type QuickLogModalProps = {
@@ -56,6 +52,38 @@ const INCOME_CATEGORIES = [
   'Lainnya',
 ];
 
+const ALLOWED_CATEGORIES = [...new Set([...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES])];
+
+type AiParsedTransaction = {
+  type: string;
+  amount: number; // RUPIAH (bukan sen), sesuai kontrak Edge Function
+  category: string;
+  suggested_wallet: string;
+  note: string;
+};
+
+/** Validasi payload AI sebelum dipakai UI/disimpan. */
+function sanitizeAiResult(raw: unknown, wallets: LocalWallet[]): AiParsedTransaction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Record<string, unknown>;
+  const amount = Number(data.amount);
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 999_999_999_999) return null;
+
+  const category = typeof data.category === 'string' && ALLOWED_CATEGORIES.includes(data.category)
+    ? data.category
+    : 'Lainnya';
+  const note = typeof data.note === 'string' ? data.note.slice(0, 100) : '';
+  const suggested = typeof data.suggested_wallet === 'string' ? data.suggested_wallet : '';
+
+  return {
+    type: data.type === 'income' ? 'income' : 'expense',
+    amount,
+    category,
+    suggested_wallet: wallets.some((w) => w.name === suggested) ? suggested : '',
+    note,
+  };
+}
+
 export function QuickLogModal({
   visible,
   userId,
@@ -74,14 +102,14 @@ export function QuickLogModal({
   // AI input fields
   const [aiText, setAiText] = useState('');
   const [aiParsing, setAiParsing] = useState(false);
-  const [aiResult, setAiResult] = useState<{
-    type: string;
-    amount: number;
-    category: string;
-    suggested_wallet: string;
-    note: string;
-  } | null>(null);
+  const [aiResult, setAiResult] = useState<AiParsedTransaction | null>(null);
   const [isOnline, setIsOnline] = useState(true);
+
+  const loadWallets = useCallback(() => {
+    const userWallets = getWalletsLocal(userId);
+    setWallets(userWallets);
+    setSelectedWallet((current) => current ?? userWallets[0] ?? null);
+  }, [userId]);
 
   // Muat daftar dompet dan status koneksi saat modal dibuka
   useEffect(() => {
@@ -89,15 +117,7 @@ export function QuickLogModal({
       loadWallets();
       checkConnection();
     }
-  }, [visible, userId]);
-
-  const loadWallets = () => {
-    const userWallets = getWalletsLocal(userId);
-    setWallets(userWallets);
-    if (userWallets.length > 0 && !selectedWallet) {
-      setSelectedWallet(userWallets[0]);
-    }
-  };
+  }, [visible, loadWallets]);
 
   const checkConnection = async () => {
     const state = await NetInfo.fetch();
@@ -127,36 +147,32 @@ export function QuickLogModal({
       const { data, error: fnError } = await supabase.functions.invoke(
         'parse-quick-log',
         {
-          body: { text: aiText.trim(), userId },
+          body: {
+            text: aiText.trim(),
+            walletNames: wallets.map((wallet) => wallet.name),
+          },
         }
       );
 
       if (fnError) throw fnError;
 
-      if (data?.success && data?.data) {
-        const parsed = data.data;
-        setType(
-          parsed.type === 'income' ? 'income' : 'expense'
-        );
-        setAmount(parsed.amount.toString());
-        setCategory(parsed.category || 'Lainnya');
-        setDescription(parsed.note || aiText);
-
-        // Pilih dompet yang disarankan jika ada
-        if (parsed.suggested_wallet && wallets.length > 0) {
-          const matched = wallets.find(
-            (w) => w.name === parsed.suggested_wallet
-          );
-          if (matched) {
-            setSelectedWallet(matched);
-          }
-        }
-
-        setAiResult(parsed);
-        setAiText(''); // Bersihkan input AI setelah parsing
-      } else {
-        setError('Gagal mem-parsing teks');
+      const parsed = sanitizeAiResult(data?.data, wallets);
+      if (!parsed) {
+        setError('Hasil AI tidak valid — silakan input manual');
+        return;
       }
+
+      setType(parsed.type === 'income' ? 'income' : 'expense');
+      setAmount(parsed.amount.toString()); // Edge Function mengembalikan RUPIAH
+      setCategory(parsed.category);
+      setDescription(parsed.note || aiText);
+
+      // Hanya pilih dompet yang benar-benar milik user saat ini.
+      const matched = wallets.find((w) => w.name === parsed.suggested_wallet);
+      if (matched) setSelectedWallet(matched);
+
+      setAiResult(parsed);
+      setAiText(''); // Bersihkan input AI setelah parsing
     } catch (err) {
       setError('Gagal menghubungi layanan AI');
       console.error('[AI Parse] Error:', err);
@@ -187,7 +203,7 @@ export function QuickLogModal({
     setSaving(true);
 
     try {
-      const transactionId = crypto.randomUUID();
+      const transactionId = createId();
       const now = new Date().toISOString();
 
       // Simpan ke SQLite lokal dengan is_synced = false (offline-first)
@@ -215,7 +231,9 @@ export function QuickLogModal({
       onTransactionSaved();
     } catch (err) {
       setSaving(false);
-      setError('Gagal menyimpan transaksi');
+      setError(
+        `Gagal menyimpan transaksi: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   };
 
@@ -278,7 +296,8 @@ export function QuickLogModal({
                 <View style={styles.aiResultBox}>
                   <Text style={styles.aiResultLabel}>Hasil Parsing:</Text>
                   <Text style={styles.aiResultText}>
-                    {aiResult.type === 'income' ? '+' : '-'}{formatIDR(aiResult.amount)} •
+                    {aiResult.type === 'income' ? '+' : '-'}
+                    {formatIDR(toCents(aiResult.amount))} •
                     {aiResult.category} • {aiResult.note}
                   </Text>
                 </View>

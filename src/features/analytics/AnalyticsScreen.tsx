@@ -3,7 +3,7 @@
  * Menampilkan ringkasan mingguan: tingkat penyelesaian kebiasaan vs total pengeluaran
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -11,23 +11,19 @@ import {
   StyleSheet,
   StatusBar,
   SafeAreaView,
-  TouchableOpacity,
 } from 'react-native';
 import {
   getWalletsLocal,
   getTransactionsLocal,
   getHabitsLocal,
-  getHabitLogsLocal,
-  getWalletBalanceCents,
+  getAllHabitLogsLocal,
 } from '@/db/local/database';
-import { formatIDR, fromCents } from '@/utils/money';
+import { formatIDR, toCents } from '@/utils/money';
 import type { LocalWallet, LocalTransaction, LocalHabit, LocalHabitLog } from '@/types/database';
 
 type AnalyticsScreenProps = {
   userId: string;
 };
-
-const DAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 
 export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
   const [wallets, setWallets] = useState<LocalWallet[]>([]);
@@ -36,35 +32,33 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
   const [logs, setLogs] = useState<LocalHabitLog[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadData();
-  }, [userId]);
-
-  const loadData = () => {
+  const loadData = useCallback(() => {
     const ws = getWalletsLocal(userId);
     const ts = getTransactionsLocal(userId);
     const hs = getHabitsLocal(userId, false);
-    const ls = getHabitLogsLocal(''); // Ambil semua log
+    const ls = getAllHabitLogsLocal(userId); // Hanya log milik user ini
 
     setWallets(ws);
     setTransactions(ts);
     setHabits(hs);
     setLogs(ls);
     setLoading(false);
-  };
+  }, [userId]);
 
-  // Hitung total pengeluaran dan pemasukan minggu ini
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  // Minggu analitik memakai jendela UTC (Senin 00:00 sampai Senin berikutnya).
   const now = new Date();
-  const weekStart = new Date(now);
-  weekStart.setDate(now.getDate() - now.getDay() + 1); // Senin
-  weekStart.setHours(0, 0, 0, 0);
-  const weekEnd = new Date(weekStart);
-  weekEnd.setDate(weekStart.getDate() + 6);
-  weekEnd.setHours(23, 59, 59, 999);
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const daysSinceMonday = (new Date(todayUtc).getUTCDay() + 6) % 7;
+  const weekStart = new Date(todayUtc - daysSinceMonday * 86_400_000);
+  const weekEnd = new Date(weekStart.getTime() + 7 * 86_400_000);
 
   const weekTransactions = transactions.filter((t) => {
-    const d = new Date(t.transaction_date);
-    return d >= weekStart && d <= weekEnd;
+    const time = Date.parse(t.transaction_date);
+    return Number.isFinite(time) && time >= weekStart.getTime() && time < weekEnd.getTime();
   });
 
   const totalExpense = weekTransactions
@@ -77,9 +71,21 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
 
   // Hitung tingkat penyelesaian kebiasaan minggu ini
   const habitCompletion = habits.map((h) => {
-    const habitLogs = logs.filter((l) => l.habit_id === h.id);
-    const completedCount = habitLogs.filter((l) => !l.is_missed).length;
-    const targetPerWeek = h.frequency_type === 'daily' ? 7 : h.frequency_type === 'weekly' ? 1 : 4;
+    const habitLogs = logs.filter((l) => {
+      if (l.habit_id !== h.id || l.is_missed) return false;
+      const time = Date.parse(l.completed_at);
+      return Number.isFinite(time) && time >= weekStart.getTime() && time < weekEnd.getTime();
+    });
+    const completedCount = habitLogs.length;
+    const targetPerCycle = Math.max(1, h.target_count || 1);
+    const targetPerWeek =
+      h.frequency_type === 'daily'
+        ? 7 * targetPerCycle
+        : h.frequency_type === 'weekly'
+          ? targetPerCycle
+          : h.frequency_type === 'monthly'
+            ? Math.ceil((30 / 7) * targetPerCycle)
+            : Math.max(1, targetPerCycle);
     const completionRate = Math.min((completedCount / targetPerWeek) * 100, 100);
 
     return {
@@ -97,8 +103,9 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
       ? habitCompletion.reduce((sum, h) => sum + h.completionRate, 0) /
         habitCompletion.length
       : 0;
+  const safeAvgCompletion = Number.isFinite(avgCompletion) ? avgCompletion : 0;
 
-  const totalBalance = wallets.reduce((sum, w) => sum + getWalletBalanceCents(w.id), 0);
+  const totalBalance = wallets.reduce((sum, w) => sum + (Number.isFinite(w.balance_cents) ? w.balance_cents : 0), 0);
 
   if (loading) {
     return (
@@ -118,7 +125,7 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
         <View style={styles.header}>
           <Text style={styles.title}>Analitik Mingguan</Text>
           <Text style={styles.subtitle}>
-            {weekStart.toLocaleDateString('id-ID')} – {weekEnd.toLocaleDateString('id-ID')}
+            {weekStart.toLocaleDateString('id-ID', { timeZone: 'UTC' })} – {new Date(weekEnd.getTime() - 1).toLocaleDateString('id-ID', { timeZone: 'UTC' })}
           </Text>
         </View>
 
@@ -145,7 +152,7 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Tingkat Penyelesaian Kebiasaan</Text>
           <Text style={styles.sectionSubtitle}>
-            Rata-rata: {avgCompletion.toFixed(0)}% target tercapai
+            Rata-rata: {safeAvgCompletion.toFixed(0)}% target tercapai
           </Text>
           <View style={styles.habitChart}>
             {habitCompletion.map((h) => (
@@ -174,7 +181,7 @@ export function AnalyticsScreen({ userId }: AnalyticsScreenProps) {
         <View style={styles.insightCard}>
           <Text style={styles.insightTitle}>💡 Wawasan Mingguan</Text>
           <Text style={styles.insightText}>
-            {generateInsight(avgCompletion, totalIncome, totalExpense, totalBalance)}
+            {generateInsight(safeAvgCompletion, totalIncome, totalExpense, totalBalance)}
           </Text>
         </View>
       </ScrollView>
@@ -245,9 +252,10 @@ function generateInsight(
     return 'Tingkat penyelesaian kebiasaan masih rendah. Coba mulai dengan satu kebiasaan kecil setiap hari.';
   }
   if (expense > income) {
-    return 'Pengeluaran melebihi pemasukan minggu ini. Pertimbangkan untuk menurunkan pengesanan non-esensial.';
+    return 'Pengeluaran melebihi pemasukan minggu ini. Pertimbangkan untuk menurunkan pengeluaran non-esensial.';
   }
-  if (balance < 500000) {
+  // `balance` dalam cents; Rp500.000 = 50.000.000 cents.
+  if (balance < toCents(500000)) {
     return 'Saldo total masih rendah. Fokuskan pada tabungan Dana Self-Reward dan Tabungan Terkunci.';
   }
   return 'Kamu sedang di jalur yang baik. Terus catat kebiasaan dan transaksi harian untuk pengawasan yang lebih baik.';

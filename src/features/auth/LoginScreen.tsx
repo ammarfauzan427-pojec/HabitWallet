@@ -15,7 +15,6 @@ import {
   SafeAreaView,
   ScrollView,
   ActivityIndicator,
-  Alert,
 } from 'react-native';
 import { loginWithEmail, registerWithEmail, loginWithOAuth, initializeAuth } from './authService';
 import { OnboardingScreen } from './OnboardingScreen';
@@ -101,7 +100,15 @@ export function LoginScreen() {
   };
 
   if (mode === 'onboarding' && userId) {
-    return <OnboardingScreen onComplete={(id) => setUserId(id)} />;
+    return (
+      <OnboardingScreen
+        userId={userId}
+        onComplete={(id) => {
+          setUserId(id);
+          setMode('login');
+        }}
+      />
+    );
   }
 
   return (

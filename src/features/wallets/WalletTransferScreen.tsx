@@ -18,13 +18,11 @@ import {
 } from 'react-native';
 import {
   getWalletsLocal,
-  getWalletLocal,
-  updateWalletLocal,
-  adjustWalletBalanceCents,
   getWalletBalanceCents,
+  transferBetweenWalletsLocal,
 } from '@/db/local/database';
 import type { LocalWallet } from '@/types/database';
-import { toCents, fromCents, formatIDR, isValidAmount } from '@/utils/money';
+import { toCents, formatIDR, isValidAmount } from '@/utils/money';
 
 type WalletTransferScreenProps = {
   userId: string;
@@ -70,18 +68,16 @@ export function WalletTransferScreen({ userId, onComplete }: WalletTransferScree
     setLoading(true);
 
     try {
-      // Kurangi dari dompet asal
-      adjustWalletBalanceCents(fromWallet.id, -amountCents);
-      // Tambah ke dompet tujuan
-      adjustWalletBalanceCents(toWallet.id, amountCents);
+      transferBetweenWalletsLocal(userId, fromWallet.id, toWallet.id, amountCents);
+      loadWallets();
 
       setLoading(false);
       Alert.alert('Berhasil', 'Saldo telah dipindahkan', [
         { text: 'OK', onPress: () => onComplete?.() },
       ]);
-    } catch {
+    } catch (err) {
       setLoading(false);
-      setError('Gagal memproses transfer');
+      setError(err instanceof Error ? err.message : 'Gagal memproses transfer');
     }
   };
 

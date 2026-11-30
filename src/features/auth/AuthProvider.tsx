@@ -54,10 +54,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     bootstrap();
 
     const subscription = onAuthStateChange((uid, m) => {
-      if (mounted) {
+      if (!mounted) return;
+      if (uid) {
         setUserId(uid);
         setMode(m);
+        return;
       }
+      // Supabase emit `null` saat logout. Aplikasi offline-first tetap butuh
+      // user tamu lokal, kalau tidak RootNavigator akan blank screen.
+      void initializeAuth()
+        .then((result) => {
+          if (mounted && result.userId) {
+            setUserId(result.userId);
+            setMode(result.mode);
+          }
+        })
+        .catch((error) => {
+          console.warn('[AuthProvider] Fallback tamu gagal:', error);
+          if (mounted) setUserId(GUEST_USER_ID);
+        });
     });
 
     return () => {

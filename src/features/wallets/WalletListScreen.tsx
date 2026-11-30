@@ -3,7 +3,7 @@
  * Menampilkan semua dompet pengguna dengan saldo, dan tombol transfer antar-dompet
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -19,7 +19,6 @@ import {
   getWalletsLocal,
   getWalletBalanceCents,
   deleteWalletLocal,
-  adjustWalletBalanceCents,
 } from '@/db/local/database';
 import type { LocalWallet } from '@/types/database';
 import { formatIDR } from '@/utils/money';
@@ -33,15 +32,15 @@ export function WalletListScreen({ userId, onWalletPress }: WalletListScreenProp
   const [wallets, setWallets] = useState<LocalWallet[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadWallets();
-  }, [userId]);
-
-  const loadWallets = () => {
+  const loadWallets = useCallback(() => {
     const data = getWalletsLocal(userId);
     setWallets(data);
     setLoading(false);
-  };
+  }, [userId]);
+
+  useEffect(() => {
+    loadWallets();
+  }, [loadWallets]);
 
   const handleDelete = (walletId: string) => {
     Alert.alert(
@@ -49,7 +48,14 @@ export function WalletListScreen({ userId, onWalletPress }: WalletListScreenProp
       'Yakin ingin menghapus dompet ini? Saldo akan hilang permanen.',
       [
         { text: 'Batal', style: 'cancel' },
-        { text: 'Hapus', style: 'destructive', onPress: () => deleteWalletLocal(walletId) },
+        {
+          text: 'Hapus',
+          style: 'destructive',
+          onPress: () => {
+            deleteWalletLocal(walletId);
+            loadWallets();
+          },
+        },
       ]
     );
   };

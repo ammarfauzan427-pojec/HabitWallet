@@ -4,7 +4,7 @@
  * Semua jumlah uang disimpan sebagai integer cents (sen)
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -14,16 +14,18 @@ import {
   StatusBar,
   SafeAreaView,
   ScrollView,
-  Alert,
 } from 'react-native';
 import {
   createHabitLocal,
   createHabitFinanceRuleLocal,
   getWalletsLocal,
+  transaction,
 } from '@/db/local/database';
-import type { LocalWallet, LocalHabit, LocalHabitFinanceRule } from '@/types/database';
+import type { LocalWallet, LocalHabit } from '@/types/database';
 import { toCents, isValidAmount } from '@/utils/money';
+import { createId } from '@/utils/id';
 import { nowUTC } from '@/db/local/schema';
+import { scheduleHabitReminder } from '@/utils/notifications';
 
 type HabitFormScreenProps = {
   userId: string;
@@ -65,15 +67,19 @@ export function HabitFormScreen({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadWallets = () => {
+  useEffect(() => {
     setWallets(getWalletsLocal(userId));
-  };
+  }, [userId]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     setError(null);
 
     if (!name.trim()) {
       setError('Nama kebiasaan harus diisi');
+      return;
+    }
+    if (name.trim().length > 80) {
+      setError('Nama kebiasaan maksimal 80 karakter');
       return;
     }
 
@@ -81,15 +87,40 @@ export function HabitFormScreen({
       setError('Pilih dompet untuk kebiasaan');
       return;
     }
+    if (!getWalletsLocal(userId).some((w) => w.id === selectedWalletId)) {
+      setError('Dompet tidak ditemukan');
+      return;
+    }
 
     const targetCountNum = parseInt(targetCount, 10);
-    if (!targetCountNum || targetCountNum < 1) {
+    if (!Number.isSafeInteger(targetCountNum) || targetCountNum < 1) {
       setError('Target count harus lebih dari 0');
       return;
     }
 
+    const taxCents = taxAmount ? toCents(taxAmount) : 0;
+    const rewardCents = rewardAmount ? toCents(rewardAmount) : 0;
+    const streakTarget = parseInt(rewardStreakTarget, 10);
+    if (taxAmount && !isValidAmount(taxCents)) {
+      setError('Nominal Habit Tax tidak valid');
+      return;
+    }
+    if (rewardAmount && !isValidAmount(rewardCents)) {
+      setError('Nominal Reward tidak valid');
+      return;
+    }
+    if (rewardAmount && (!Number.isSafeInteger(streakTarget) || streakTarget < 1)) {
+      setError('Target streak tidak valid');
+      return;
+    }
+    if (reminderEnabled && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(reminderTime)) {
+      setError('Jam pengingat harus HH:MM (00:00–23:59)');
+      return;
+    }
+
+    setLoading(true);
     const now = nowUTC();
-    const habitId = crypto.randomUUID();
+    const habitId = createId();
 
     const habit: LocalHabit = {
       id: habitId,
@@ -112,51 +143,52 @@ export function HabitFormScreen({
     };
 
     try {
-      createHabitLocal(habit);
+      // Habit + aturan finansial harus atomik.
+      transaction(() => {
+        createHabitLocal(habit);
 
-      // Buat aturan Habit Tax jika ada jumlah
-      if (taxAmount && isValidAmount(toCents(taxAmount))) {
-        const ruleId = crypto.randomUUID();
-        createHabitFinanceRuleLocal({
-          id: ruleId,
-          habit_id: habitId,
-          rule_type: 'tax_on_miss',
-          trigger_condition: JSON.stringify({ streak: 1 }),
-          amount_cents: toCents(taxAmount),
-          wallet_id: selectedWalletId,
-          category: 'habit_tax',
-          description: 'Denda kebiasaan terlewat',
-          is_active: 1,
-          is_synced: 0,
-        });
-      }
+        if (taxAmount && isValidAmount(taxCents)) {
+          createHabitFinanceRuleLocal({
+            id: createId(),
+            habit_id: habitId,
+            rule_type: 'tax_on_miss',
+            trigger_condition: JSON.stringify({ streak: 1 }),
+            amount_cents: taxCents,
+            wallet_id: selectedWalletId,
+            category: 'habit_tax',
+            description: 'Denda kebiasaan terlewat',
+            is_active: 1,
+            is_synced: 0,
+          });
+        }
 
-      // Buat aturan Reward jika ada jumlah dan target streak
-      if (
-        rewardAmount &&
-        isValidAmount(toCents(rewardAmount)) &&
-        rewardStreakTarget
-      ) {
-        const ruleId = crypto.randomUUID();
-        createHabitFinanceRuleLocal({
-          id: ruleId,
-          habit_id: habitId,
-          rule_type: 'reward_on_streak',
-          trigger_condition: JSON.stringify({ streak: parseInt(rewardStreakTarget, 10) }),
-          amount_cents: toCents(rewardAmount),
-          wallet_id: selectedWalletId,
-          category: 'habit_reward',
-          description: 'Reward streak target tercapai',
-          is_active: 1,
-          is_synced: 0,
-        });
+        if (rewardAmount && isValidAmount(rewardCents)) {
+          createHabitFinanceRuleLocal({
+            id: createId(),
+            habit_id: habitId,
+            rule_type: 'reward_on_streak',
+            trigger_condition: JSON.stringify({ streak: streakTarget }),
+            amount_cents: rewardCents,
+            wallet_id: selectedWalletId,
+            category: 'habit_reward',
+            description: 'Reward streak target tercapai',
+            is_active: 1,
+            is_synced: 0,
+          });
+        }
+      });
+
+      if (reminderEnabled && reminderTime) {
+        void scheduleHabitReminder(habitId, habit.name, reminderTime).catch((err) =>
+          console.warn('[HabitForm] Gagal menjadwalkan pengingat:', err)
+        );
       }
 
       setLoading(false);
       onComplete?.();
-    } catch {
+    } catch (err) {
       setLoading(false);
-      setError('Gagal menyimpan kebiasaan');
+      setError(`Gagal menyimpan kebiasaan: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -170,8 +202,6 @@ export function HabitFormScreen({
       </SafeAreaView>
     );
   }
-
-  loadWallets();
 
   return (
     <SafeAreaView style={styles.container}>

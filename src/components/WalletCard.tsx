@@ -5,7 +5,7 @@
 
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { WalletType } from '@/types/database';
-import { formatIDR, fromCents } from '@/utils/money';
+import { formatIDR } from '@/utils/money';
 
 type WalletCardProps = {
   wallet: {
@@ -34,8 +34,6 @@ const typeLabels: Record<WalletType, string> = {
 };
 
 export function WalletCard({ wallet, onPress }: WalletCardProps) {
-  const balanceDisplay = fromCents(wallet.balance_cents);
-
   return (
     <TouchableOpacity
       style={[styles.card, onPress && styles.pressable]}

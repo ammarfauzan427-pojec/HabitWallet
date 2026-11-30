@@ -11,6 +11,7 @@
 import { StatusBar } from 'expo-status-bar';
 import { useState, useEffect } from 'react';
 import { SafeAreaView, ScrollView, Text } from 'react-native';
+import NetInfo from '@react-native-community/netinfo';
 import { AuthProvider, useAuth } from './src/features/auth/AuthProvider';
 import { LoginScreen } from './src/features/auth/LoginScreen';
 import { OnboardingScreen } from './src/features/auth/OnboardingScreen';
@@ -19,7 +20,8 @@ import { WalletListScreen } from './src/features/wallets/WalletListScreen';
 import { WalletTransferScreen } from './src/features/wallets/WalletTransferScreen';
 import { AnalyticsScreen } from './src/features/analytics/AnalyticsScreen';
 import { ErrorBoundary } from './src/components/ErrorBoundary';
-import { initLocalDatabase } from './src/db/local/database';
+import { getOnboardedUserId, getWalletsLocal, initLocalDatabase } from './src/db/local/database';
+import { setOnlineStatus, syncAll } from './src/db/sync/syncEngine';
 import {
   requestNotificationPermissions,
   onNotificationPress,
@@ -101,10 +103,58 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AuthProvider>
+        <SyncBridge />
         <RootNavigator screen={screen} setScreen={setScreen} startupError={startupError} />
       </AuthProvider>
     </ErrorBoundary>
   );
+}
+
+/**
+ * Menjalankan sinkronisasi outbox di background saat online.
+ * syncAll() sudah menangkap errorInternal; .catch di sini lapisan terakhir agar
+ * tidak pernah muncul unhandled promise rejection saat offline/skema berbeda.
+ */
+function SyncBridge() {
+  const { userId } = useAuth();
+
+  useEffect(() => {
+    if (!userId) return;
+    let active = true;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const runSync = () => {
+      if (!active) return;
+      void syncAll(userId).catch((error) =>
+        console.warn('[Sync] Sinkronisasi dilewati:', error)
+      );
+    };
+
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const online = state.isConnected === true;
+      setOnlineStatus(online);
+      if (online) runSync();
+    });
+
+    NetInfo.fetch()
+      .then((state) => {
+        if (!active) return;
+        const online = state.isConnected === true;
+        setOnlineStatus(online);
+        if (online) runSync();
+      })
+      .catch(() => setOnlineStatus(false));
+
+    timer = setInterval(runSync, 5 * 60 * 1000);
+
+    return () => {
+      active = false;
+      unsubscribe();
+      if (timer) clearInterval(timer);
+    };
+  }, [userId]);
+
+  return null;
 }
 
 function RootNavigator({
@@ -123,9 +173,11 @@ function RootNavigator({
     if (loading) return;
     if (!userId) return;
 
-    // Cek apakah sudah onboarding (cek apakah ada dompet di SQLite)
-    // Untuk tahap ini, gunakan flag sederhana
-    setHasOnboarded(true);
+    // Onboarding dianggap selesai hanya jika penanda user cocok DAN dompet
+    // hasil seeding benar-benar ada di SQLite.
+    const onboardedUserId = getOnboardedUserId();
+    const wallets = getWalletsLocal(userId);
+    setHasOnboarded(onboardedUserId === userId && wallets.length > 0);
   }, [loading, userId]);
 
   // Pindahkan perubahan screen ke effect — jangan call setState saat render.
@@ -133,7 +185,9 @@ function RootNavigator({
     if (loading || !userId || hasOnboarded === null) return;
     if (screen !== 'loading') return;
 
-    if (isAuthenticated || mode === 'guest') {
+    if (hasOnboarded) {
+      setScreen('dashboard');
+    } else if (isAuthenticated || mode === 'guest') {
       setScreen('onboarding');
     } else {
       setScreen('auth');
@@ -154,7 +208,15 @@ function RootNavigator({
       content = <LoginScreen />;
       break;
     case 'onboarding':
-      content = <OnboardingScreen onComplete={() => setScreen('dashboard')} />;
+      content = (
+        <OnboardingScreen
+          userId={userId}
+          onComplete={(onboardedUserId) => {
+            if (onboardedUserId === userId) setHasOnboarded(true);
+            setScreen('dashboard');
+          }}
+        />
+      );
       break;
     case 'dashboard':
       content = <DashboardScreen userId={userId} />;

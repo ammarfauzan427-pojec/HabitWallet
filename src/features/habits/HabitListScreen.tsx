@@ -4,7 +4,7 @@
  * Tombol tambah kebiasaan baru
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -18,15 +18,14 @@ import {
 } from 'react-native';
 import {
   getHabitsLocal,
-  createHabitLocal,
   deleteHabitLocal,
-  updateHabitLocal,
   isHabitLoggedForDateLocal,
-  createHabitLogLocal,
 } from '@/db/local/database';
 import type { LocalHabit } from '@/types/database';
 import { nowUTC } from '@/db/local/schema';
 import { HabitItem } from '@/components/HabitItem';
+import { completeHabit, uncompleteHabit, utcDay } from '@/features/habits/habitService';
+import { getHabitTimestamp } from '@/utils/serverTime';
 
 type HabitListScreenProps = {
   userId: string;
@@ -36,15 +35,11 @@ export function HabitListScreen({ userId }: HabitListScreenProps) {
   const [habits, setHabits] = useState<LocalHabit[]>([]);
   const [completedHabitIds, setCompletedHabitIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const today = nowUTC().split('T')[0];
+  const today = utcDay(nowUTC());
 
-  useEffect(() => {
-    loadHabits();
-  }, [userId]);
-
-  const loadHabits = () => {
+  const loadHabits = useCallback(() => {
     const data = getHabitsLocal(userId, true);
     setHabits(data);
 
@@ -57,40 +52,27 @@ export function HabitListScreen({ userId }: HabitListScreenProps) {
     });
     setCompletedHabitIds(completed);
     setLoading(false);
-  };
+  }, [userId, today]);
 
-  const handleToggle = (habitId: string) => {
+  useEffect(() => {
+    loadHabits();
+  }, [loadHabits]);
+
+  const handleToggle = async (habitId: string) => {
     const isCompleted = completedHabitIds.has(habitId);
-    const habit = habits.find((h) => h.id === habitId);
-    if (!habit) return;
+    if (!habits.some((h) => h.id === habitId)) return;
 
-    if (!isCompleted) {
-      // Tandai selesai — buat habit_log dan update streak
-      const newCompleted = new Set(completedHabitIds);
-      newCompleted.add(habitId);
-      setCompletedHabitIds(newCompleted);
-
-      const logId = crypto.randomUUID();
-      const now = nowUTC();
-      createHabitLogLocal({
-        id: logId,
-        habit_id: habitId,
-        user_id: userId,
-        completed_at: now,
-        is_missed: 0,
-        note: null,
-        is_synced: 0,
-      });
-
-      updateHabitLocal(habitId, {
-        streak_count: habit.streak_count + 1,
-        last_completed_at: now,
-      });
-    } else {
-      // Batalkan selesai
-      const newCompleted = new Set(completedHabitIds);
-      newCompleted.delete(habitId);
-      setCompletedHabitIds(newCompleted);
+    setError(null);
+    try {
+      const { iso } = await getHabitTimestamp();
+      if (isCompleted) {
+        uncompleteHabit(userId, habitId, iso);
+      } else {
+        completeHabit(userId, habitId, iso);
+      }
+      loadHabits();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan kebiasaan');
     }
   };
 
@@ -100,7 +82,14 @@ export function HabitListScreen({ userId }: HabitListScreenProps) {
       'Yakin ingin menghapus kebiasaan ini? Data log akan ikut terhapus.',
       [
         { text: 'Batal', style: 'cancel' },
-        { text: 'Hapus', style: 'destructive', onPress: () => deleteHabitLocal(habitId) },
+        {
+          text: 'Hapus',
+          style: 'destructive',
+          onPress: () => {
+            deleteHabitLocal(habitId);
+            loadHabits();
+          },
+        },
       ]
     );
   };
@@ -135,6 +124,8 @@ export function HabitListScreen({ userId }: HabitListScreenProps) {
           </TouchableOpacity>
         </View>
 
+        {error && <Text style={styles.errorText}>{error}</Text>}
+
         {habits.length === 0 ? (
           <View style={styles.emptyState}>
             <Text style={styles.emptyText}>Belum ada kebiasaan</Text>
@@ -153,7 +144,7 @@ export function HabitListScreen({ userId }: HabitListScreenProps) {
                 habit={item}
                 isCompleted={completedHabitIds.has(item.id)}
                 onToggle={handleToggle}
-                onPress={() => {}}
+                onPress={() => handleDelete(item.id)}
               />
             )}
             keyExtractor={(item) => item.id}
@@ -249,5 +240,11 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  errorText: {
+    color: '#B91C1C',
+    fontSize: 13,
+    marginHorizontal: 20,
+    marginBottom: 8,
   },
 });

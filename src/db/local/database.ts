@@ -6,12 +6,9 @@
 import { openDatabaseSync, SQLiteDatabase, SQLiteBindValue } from 'expo-sqlite';
 import {
   initializeLocalDatabase,
-  CREATE_TABLES_SQL,
-  LOCAL_SCHEMA_VERSION,
-  toCents,
-  fromCents,
   nowUTC,
 } from './schema';
+import { createId } from '@/utils/id';
 import {
   LocalUser,
   LocalWallet,
@@ -96,6 +93,38 @@ export function transaction<T>(fn: () => T): T {
   return db.withTransactionSync(fn as () => void) as unknown as T;
 }
 
+/**
+ * Whitelist kolom yang boleh di-UPDATE. Nama kolom berasal dari objek JavaScript
+ * (bukan input pengguna), tetapi whitelist mencegah SQL injection jika suatu hari
+ * objek tersebut berasal dari payload network.
+ */
+const UPDATABLE_FIELDS: Record<string, readonly string[]> = {
+  users: ['email', 'full_name', 'avatar_url', 'is_synced'],
+  wallets: ['name', 'type', 'currency', 'balance_cents', 'is_default', 'is_synced'],
+  transactions: ['type', 'category', 'amount_cents', 'description', 'transaction_date', 'habit_id', 'is_synced'],
+  habits: ['name', 'description', 'frequency_type', 'frequency_config', 'target_count', 'streak_count', 'longest_streak', 'last_completed_at', 'is_active', 'reminder_time', 'reminder_enabled', 'is_synced'],
+  habit_finance_rules: ['rule_type', 'trigger_condition', 'amount_cents', 'wallet_id', 'category', 'description', 'is_active', 'is_synced'],
+};
+
+function buildUpdate(
+  table: keyof typeof UPDATABLE_FIELDS,
+  updates: Record<string, unknown>,
+  extraExcluded: string[] = []
+): { setClause: string; values: SQLiteBindValue[] } {
+  const allowed = UPDATABLE_FIELDS[table];
+  const excluded = new Set(['id', 'created_at', ...extraExcluded]);
+  const fields = Object.keys(updates).filter((key) => allowed.includes(key) && !excluded.has(key));
+  if (fields.length === 0) return { setClause: '', values: [] };
+
+  return {
+    setClause: fields.map((field) => `${field} = ?`).join(', '),
+    values: fields.map((field) => {
+      const value = updates[field];
+      return (value === undefined ? null : value) as SQLiteBindValue;
+    }),
+  };
+}
+
 // ============================================================================
 // Sync Metadata Helpers
 // ============================================================================
@@ -128,6 +157,21 @@ export function getSchemaVersion(): number {
   return version ? parseInt(version, 10) : 0;
 }
 
+/** ID user yang sudah menyelesaikan onboarding (dipakai untuk routing awal). */
+const ONBOARDING_USER_KEY = 'onboarding_user_id';
+
+export function getOnboardedUserId(): string | null {
+  return getSyncMetadata(ONBOARDING_USER_KEY);
+}
+
+export function setOnboardedUserId(userId: string): void {
+  setSyncMetadata(ONBOARDING_USER_KEY, userId);
+}
+
+export function clearOnboardedUserId(): void {
+  execute('DELETE FROM sync_metadata WHERE key = ?', [ONBOARDING_USER_KEY]);
+}
+
 // ============================================================================
 // Outbox for Offline-First Sync
 // ============================================================================
@@ -149,7 +193,7 @@ export function addToOutbox(
   operation: 'INSERT' | 'UPDATE' | 'DELETE',
   payload: Record<string, unknown>
 ): void {
-  const id = crypto.randomUUID();
+  const id = createId();
   execute(
     `INSERT INTO outbox (id, table_name, record_id, operation, payload, created_at, retry_count)
      VALUES (?, ?, ?, ?, ?, ?, 0)`,
@@ -175,6 +219,48 @@ export function incrementOutboxRetry(id: string): void {
   execute('UPDATE outbox SET retry_count = retry_count + 1 WHERE id = ?', [id]);
 }
 
+/**
+ * Tandai baris lokal sebagai tersinkron TANPA menambah entri outbox baru.
+ * Dipakai engine sync setelah push berhasil.
+ */
+export function markLocalSynced(tableName: string, id: string): void {
+  const allowed = ['users', 'wallets', 'transactions', 'habits', 'habit_logs', 'habit_finance_rules'];
+  if (!allowed.includes(tableName)) return;
+  execute(`UPDATE ${tableName} SET is_synced = 1 WHERE id = ?`, [id]);
+}
+
+/** Tulis baris hasil pull langsung ke SQLite dengan is_synced = 1. */
+export function upsertLocalSynced(
+  tableName: string,
+  row: Record<string, unknown>
+): void {
+  const columns = {
+    users: ['id', 'email', 'full_name', 'avatar_url', 'created_at', 'updated_at', 'is_synced'],
+    wallets: ['id', 'user_id', 'name', 'type', 'currency', 'balance_cents', 'is_default', 'created_at', 'updated_at', 'is_synced'],
+    transactions: ['id', 'user_id', 'wallet_id', 'habit_id', 'type', 'category', 'amount_cents', 'description', 'transaction_date', 'created_at', 'updated_at', 'is_synced'],
+    habits: ['id', 'user_id', 'wallet_id', 'name', 'description', 'frequency_type', 'frequency_config', 'target_count', 'streak_count', 'longest_streak', 'last_completed_at', 'is_active', 'reminder_time', 'reminder_enabled', 'created_at', 'updated_at', 'is_synced'],
+    habit_logs: ['id', 'habit_id', 'user_id', 'completed_at', 'is_missed', 'note', 'created_at', 'updated_at', 'is_synced'],
+    habit_finance_rules: ['id', 'habit_id', 'rule_type', 'trigger_condition', 'amount_cents', 'wallet_id', 'category', 'description', 'is_active', 'created_at', 'updated_at', 'is_synced'],
+  } as const;
+
+  const allowed = columns[tableName as keyof typeof columns];
+  if (!allowed) return;
+
+  const entries = allowed
+    .filter((column) => Object.prototype.hasOwnProperty.call(row, column))
+    .map((column) => [column, row[column]] as const);
+  if (entries.length === 0) return;
+
+  const columnList = entries.map(([column]) => column).join(', ');
+  const placeholders = entries.map(() => '?').join(', ');
+  const values = entries.map(([, value]) => (value === undefined ? null : value)) as SQLiteBindValue[];
+
+  execute(
+    `INSERT OR REPLACE INTO ${tableName} (${columnList}) VALUES (${placeholders})`,
+    values
+  );
+}
+
 // ============================================================================
 // Users
 // ============================================================================
@@ -198,14 +284,10 @@ export function getUserByEmailLocal(email: string): LocalUser | null {
 }
 
 export function updateUserLocal(id: string, updates: Partial<LocalUser>): void {
-  const fields = Object.keys(updates).filter(k => k !== 'id' && k !== 'created_at');
-  if (fields.length === 0) return;
+  const { setClause, values } = buildUpdate('users', updates as Record<string, unknown>);
+  if (!setClause) return;
 
-  const setClause = fields.map(f => `${f} = ?`).join(', ');
-  const values = fields.map(f => (updates as Record<string, unknown>)[f]);
-  values.push(nowUTC(), id);
-
-  execute(`UPDATE users SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
+  execute(`UPDATE users SET ${setClause}, updated_at = ? WHERE id = ?`, [...values, nowUTC(), id]);
   addToOutbox('users', id, 'UPDATE', { id, ...updates });
 }
 
@@ -243,14 +325,10 @@ export function getWalletLocal(id: string): LocalWallet | null {
 }
 
 export function updateWalletLocal(id: string, updates: Partial<LocalWallet>): void {
-  const fields = Object.keys(updates).filter(k => k !== 'id' && k !== 'created_at' && k !== 'user_id');
-  if (fields.length === 0) return;
+  const { setClause, values } = buildUpdate('wallets', updates as Record<string, unknown>, ['user_id']);
+  if (!setClause) return;
 
-  const setClause = fields.map(f => `${f} = ?`).join(', ');
-  const values = fields.map(f => (updates as Record<string, unknown>)[f]);
-  values.push(nowUTC(), id);
-
-  execute(`UPDATE wallets SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
+  execute(`UPDATE wallets SET ${setClause}, updated_at = ? WHERE id = ?`, [...values, nowUTC(), id]);
   addToOutbox('wallets', id, 'UPDATE', { id, ...updates });
 }
 
@@ -263,27 +341,58 @@ export function deleteWalletLocal(id: string): void {
 // Transactions
 // ============================================================================
 
+/** Delta saldo dompet untuk setiap jenis transaksi (integer sen). */
+export function transactionBalanceDelta(type: LocalTransaction['type'], amountCents: number): number {
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) return 0;
+  switch (type) {
+    case 'income':
+    case 'habit_reward':
+      return amountCents;
+    case 'expense':
+    case 'habit_tax':
+      return -amountCents;
+    case 'transfer':
+      // Transfer antar-dompet ditulis sebagai dua transaksi terpisah oleh pemanggil.
+      return 0;
+    default:
+      return 0;
+  }
+}
+
 export function createTransactionLocal(tx: Omit<LocalTransaction, 'created_at' | 'updated_at'>): void {
-  const now = nowUTC();
-  execute(
-    `INSERT INTO transactions (id, user_id, wallet_id, habit_id, type, category, amount_cents, description, transaction_date, created_at, updated_at, is_synced)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      tx.id,
-      tx.user_id,
-      tx.wallet_id,
-      tx.habit_id,
-      tx.type,
-      tx.category,
-      tx.amount_cents,
-      tx.description,
-      tx.transaction_date,
-      now,
-      now,
-      tx.is_synced,
-    ]
-  );
-  addToOutbox('transactions', tx.id, 'INSERT', tx);
+  if (!Number.isSafeInteger(tx.amount_cents) || tx.amount_cents <= 0) {
+    throw new Error('Jumlah transaksi harus berupa integer sen yang positif');
+  }
+
+  // Transaksi + perubahan saldo + outbox harus atomik. Jika salah satu gagal,
+  // tidak boleh ada transaksi tercatat tanpa perubahan saldo (atau sebaliknya).
+  transaction(() => {
+    const now = nowUTC();
+    execute(
+      `INSERT INTO transactions (id, user_id, wallet_id, habit_id, type, category, amount_cents, description, transaction_date, created_at, updated_at, is_synced)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        tx.id,
+        tx.user_id,
+        tx.wallet_id,
+        tx.habit_id,
+        tx.type,
+        tx.category,
+        tx.amount_cents,
+        tx.description,
+        tx.transaction_date,
+        now,
+        now,
+        tx.is_synced,
+      ]
+    );
+    addToOutbox('transactions', tx.id, 'INSERT', tx);
+
+    const delta = transactionBalanceDelta(tx.type, tx.amount_cents);
+    if (delta !== 0) {
+      adjustWalletBalanceCents(tx.wallet_id, delta);
+    }
+  });
 }
 
 export function getTransactionsLocal(
@@ -319,14 +428,10 @@ export function getTransactionLocal(id: string): LocalTransaction | null {
 }
 
 export function updateTransactionLocal(id: string, updates: Partial<LocalTransaction>): void {
-  const fields = Object.keys(updates).filter(k => k !== 'id' && k !== 'created_at' && k !== 'user_id');
-  if (fields.length === 0) return;
+  const { setClause, values } = buildUpdate('transactions', updates as Record<string, unknown>, ['user_id']);
+  if (!setClause) return;
 
-  const setClause = fields.map(f => `${f} = ?`).join(', ');
-  const values = fields.map(f => (updates as Record<string, unknown>)[f]);
-  values.push(nowUTC(), id);
-
-  execute(`UPDATE transactions SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
+  execute(`UPDATE transactions SET ${setClause}, updated_at = ? WHERE id = ?`, [...values, nowUTC(), id]);
   addToOutbox('transactions', id, 'UPDATE', { id, ...updates });
 }
 
@@ -386,14 +491,10 @@ export function getHabitLocal(id: string): LocalHabit | null {
 }
 
 export function updateHabitLocal(id: string, updates: Partial<LocalHabit>): void {
-  const fields = Object.keys(updates).filter(k => k !== 'id' && k !== 'created_at' && k !== 'user_id');
-  if (fields.length === 0) return;
+  const { setClause, values } = buildUpdate('habits', updates as Record<string, unknown>, ['user_id']);
+  if (!setClause) return;
 
-  const setClause = fields.map(f => `${f} = ?`).join(', ');
-  const values = fields.map(f => (updates as Record<string, unknown>)[f]);
-  values.push(nowUTC(), id);
-
-  execute(`UPDATE habits SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
+  execute(`UPDATE habits SET ${setClause}, updated_at = ? WHERE id = ?`, [...values, nowUTC(), id]);
   addToOutbox('habits', id, 'UPDATE', { id, ...updates });
 }
 
@@ -454,13 +555,130 @@ export function getHabitLogLocal(id: string): LocalHabitLog | null {
   return queryFirst<LocalHabitLog>('SELECT * FROM habit_logs WHERE id = ?', [id]);
 }
 
-// Check if habit already logged for a specific date (local date)
+// Cek apakah kebiasaan sudah DISIELESAIKAN pada tanggal UTC tertentu.
+// Log dengan is_missed = 1 bukan penyelesaian, jadi tidak boleh ditampilkan centang.
 export function isHabitLoggedForDateLocal(habitId: string, date: string): boolean {
   const row = queryFirst<{ count: number }>(
-    'SELECT COUNT(*) as count FROM habit_logs WHERE habit_id = ? AND date(completed_at) = date(?)',
+    `SELECT COUNT(*) as count FROM habit_logs
+     WHERE habit_id = ? AND is_missed = 0 AND date(completed_at) = date(?)`,
     [habitId, date]
   );
   return (row?.count || 0) > 0;
+}
+
+/**
+ * Hapus log kebiasaan pada tanggal UTC tertentu (dipakai saat un-check).
+ * DELETE juga masuk outbox agar log di Supabase ikut terhapus saat sinkronisasi.
+ */
+export function deleteHabitLogForDateLocal(habitId: string, date: string): number {
+  const rows = queryAll<{ id: string }>(
+    'SELECT id FROM habit_logs WHERE habit_id = ? AND date(completed_at) = date(?)',
+    [habitId, date]
+  );
+  if (rows.length === 0) return 0;
+
+  transaction(() => {
+    execute(
+      'DELETE FROM habit_logs WHERE habit_id = ? AND date(completed_at) = date(?)',
+      [habitId, date]
+    );
+    for (const row of rows) {
+      addToOutbox('habit_logs', row.id, 'DELETE', { id: row.id });
+    }
+  });
+  return rows.length;
+}
+
+/** Hapus log "terlewat" saat pengguna menyelesaikan kebiasaan pada hari yang sama. */
+export function deleteMissedHabitLogForDateLocal(habitId: string, date: string): number {
+  const rows = queryAll<{ id: string }>(
+    `SELECT id FROM habit_logs
+     WHERE habit_id = ? AND is_missed = 1 AND date(completed_at) = date(?)`,
+    [habitId, date]
+  );
+  if (rows.length === 0) return 0;
+
+  transaction(() => {
+    execute(
+      'DELETE FROM habit_logs WHERE habit_id = ? AND is_missed = 1 AND date(completed_at) = date(?)',
+      [habitId, date]
+    );
+    for (const row of rows) {
+      addToOutbox('habit_logs', row.id, 'DELETE', { id: row.id });
+    }
+  });
+  return rows.length;
+}
+
+/** Ambil seluruh log milik user (analitik tidak boleh mengambil log user lain). */
+export function getAllHabitLogsLocal(userId: string): LocalHabitLog[] {
+  return queryAll<LocalHabitLog>(
+    'SELECT * FROM habit_logs WHERE user_id = ? ORDER BY completed_at DESC',
+    [userId]
+  );
+}
+
+/** Hitung log selesai untuk kebiasaan dalam rentang tanggal UTC inklusif. */
+export function countCompletedLogsInRangeLocal(
+  habitId: string,
+  startDate: string,
+  endDate: string
+): number {
+  const row = queryFirst<{ count: number }>(
+    `SELECT COUNT(*) as count FROM habit_logs
+     WHERE habit_id = ? AND is_missed = 0
+       AND date(completed_at) BETWEEN date(?) AND date(?)`,
+    [habitId, startDate, endDate]
+  );
+  return row?.count || 0;
+}
+
+/** Cek apakah transaksi habit (tax/reward) sudah pernah dibuat untuk tanggal UTC tertentu. */
+export function hasHabitTransactionOnDateLocal(
+  habitId: string,
+  type: LocalTransaction['type'],
+  date: string
+): boolean {
+  const row = queryFirst<{ count: number }>(
+    `SELECT COUNT(*) as count FROM transactions
+     WHERE habit_id = ? AND type = ? AND date(transaction_date) = date(?)`,
+    [habitId, type, date]
+  );
+  return (row?.count || 0) > 0;
+}
+
+/** Ambil transaksi tax/reward habit pada tanggal UTC tertentu. */
+export function getHabitTransactionsOnDateLocal(
+  habitId: string,
+  date: string,
+  types: LocalTransaction['type'][] = ['habit_tax', 'habit_reward']
+): LocalTransaction[] {
+  if (types.length === 0) return [];
+  const placeholders = types.map(() => '?').join(', ');
+  return queryAll<LocalTransaction>(
+    `SELECT * FROM transactions
+     WHERE habit_id = ? AND type IN (${placeholders}) AND date(transaction_date) = date(?)
+     ORDER BY created_at ASC`,
+    [habitId, ...types, date]
+  );
+}
+
+/**
+ * Batalkan transaksi tax/reward habit pada tanggal UTC tertentu dan kembalikan
+ * saldo dompetnya. Dipakai saat pengguna membatalkan check-in.
+ */
+export function reverseHabitTransactionsOnDateLocal(
+  habitId: string,
+  date: string
+): void {
+  transaction(() => {
+    const rows = getHabitTransactionsOnDateLocal(habitId, date);
+    for (const row of rows) {
+      adjustWalletBalanceCents(row.wallet_id, -transactionBalanceDelta(row.type, row.amount_cents));
+      execute('DELETE FROM transactions WHERE id = ?', [row.id]);
+      addToOutbox('transactions', row.id, 'DELETE', { id: row.id });
+    }
+  });
 }
 
 // ============================================================================
@@ -505,14 +723,10 @@ export function getHabitFinanceRuleLocal(id: string): LocalHabitFinanceRule | nu
 }
 
 export function updateHabitFinanceRuleLocal(id: string, updates: Partial<LocalHabitFinanceRule>): void {
-  const fields = Object.keys(updates).filter(k => k !== 'id' && k !== 'created_at' && k !== 'habit_id');
-  if (fields.length === 0) return;
+  const { setClause, values } = buildUpdate('habit_finance_rules', updates as Record<string, unknown>, ['habit_id']);
+  if (!setClause) return;
 
-  const setClause = fields.map(f => `${f} = ?`).join(', ');
-  const values = fields.map(f => (updates as Record<string, unknown>)[f]);
-  values.push(nowUTC(), id);
-
-  execute(`UPDATE habit_finance_rules SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
+  execute(`UPDATE habit_finance_rules SET ${setClause}, updated_at = ? WHERE id = ?`, [...values, nowUTC(), id]);
   addToOutbox('habit_finance_rules', id, 'UPDATE', { id, ...updates });
 }
 
@@ -540,6 +754,66 @@ export function adjustWalletBalanceCents(walletId: string, deltaCents: MoneyCent
   updateWalletLocal(walletId, { balance_cents: newBalance });
 }
 
+/**
+ * Transfer antar-dompet: debit + kredit + dua transaksi tercatat atomik.
+ * Transfer tidak mengubah total saldo, jadi kedua transaksi bertipe `transfer`
+ * (delta saldo 0 di `transactionBalanceDelta`).
+ */
+export function transferBetweenWalletsLocal(
+  userId: string,
+  fromWalletId: string,
+  toWalletId: string,
+  amountCents: MoneyCents
+): void {
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+    throw new Error('Jumlah transfer tidak valid');
+  }
+  if (fromWalletId === toWalletId) {
+    throw new Error('Dompet asal dan tujuan harus berbeda');
+  }
+
+  transaction(() => {
+    const from = getWalletLocal(fromWalletId);
+    const to = getWalletLocal(toWalletId);
+    if (!from || !to || from.user_id !== userId || to.user_id !== userId) {
+      throw new Error('Dompet tidak ditemukan');
+    }
+    if (from.balance_cents < amountCents) {
+      throw new Error('Saldo dompet asal tidak cukup');
+    }
+
+    const now = nowUTC();
+    adjustWalletBalanceCents(fromWalletId, -amountCents);
+    adjustWalletBalanceCents(toWalletId, amountCents);
+
+    for (const [walletId, description] of [
+      [fromWalletId, `Transfer keluar ke ${to.name}`],
+      [toWalletId, `Transfer masuk dari ${from.name}`],
+    ] as const) {
+      const tx: Omit<LocalTransaction, 'created_at' | 'updated_at'> = {
+        id: createId(),
+        user_id: userId,
+        wallet_id: walletId,
+        habit_id: null,
+        type: 'transfer',
+        category: 'Transfer',
+        amount_cents: amountCents,
+        description,
+        transaction_date: now,
+        is_synced: 0,
+      };
+      execute(
+        `INSERT INTO transactions (id, user_id, wallet_id, habit_id, type, category,
+          amount_cents, description, transaction_date, created_at, updated_at, is_synced)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [tx.id, tx.user_id, tx.wallet_id, tx.habit_id, tx.type, tx.category,
+          tx.amount_cents, tx.description, tx.transaction_date, now, now, tx.is_synced]
+      );
+      addToOutbox('transactions', tx.id, 'INSERT', tx);
+    }
+  });
+}
+
 export default {
   getLocalDatabase,
   initLocalDatabase,
@@ -554,10 +828,15 @@ export default {
   getLastSyncTimestamp,
   setLastSyncTimestamp,
   getSchemaVersion,
+  getOnboardedUserId,
+  setOnboardedUserId,
+  clearOnboardedUserId,
   addToOutbox,
   getPendingOutbox,
   removeFromOutbox,
   incrementOutboxRetry,
+  markLocalSynced,
+  upsertLocalSynced,
   // Users
   createUserLocal,
   getUserLocal,
@@ -585,7 +864,14 @@ export default {
   createHabitLogLocal,
   getHabitLogsLocal,
   getHabitLogLocal,
+  getAllHabitLogsLocal,
   isHabitLoggedForDateLocal,
+  deleteHabitLogForDateLocal,
+  deleteMissedHabitLogForDateLocal,
+  countCompletedLogsInRangeLocal,
+  hasHabitTransactionOnDateLocal,
+  getHabitTransactionsOnDateLocal,
+  reverseHabitTransactionsOnDateLocal,
   // Habit Finance Rules
   createHabitFinanceRuleLocal,
   getHabitFinanceRulesLocal,
@@ -595,4 +881,5 @@ export default {
   // Money
   getWalletBalanceCents,
   adjustWalletBalanceCents,
+  transferBetweenWalletsLocal,
 };

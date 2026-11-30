@@ -19,25 +19,22 @@ import {
   ScrollView,
   TouchableOpacity,
   StyleSheet,
-  Platform,
   StatusBar,
   SafeAreaView,
 } from 'react-native';
 import { WalletCard } from '@/components/WalletCard';
 import { HabitItem } from '@/components/HabitItem';
 import { QuickLogModal } from '@/features/dashboard/QuickLogModal';
-import {
-  getWalletsLocal,
-  getHabitsLocal,
-  createUserLocal,
-  getUserLocal,
-  isHabitLoggedForDateLocal,
-  createHabitLogLocal,
-  updateHabitLocal,
-  adjustWalletBalanceCents,
-  getWalletBalanceCents,
-} from '@/db/local/database';
+import { getWalletsLocal, getHabitsLocal, isHabitLoggedForDateLocal } from '@/db/local/database';
 import { nowUTC } from '@/db/local/schema';
+import { formatIDR } from '@/utils/money';
+import { getHabitTimestamp } from '@/utils/serverTime';
+import {
+  completeHabit,
+  evaluateMissedHabits,
+  uncompleteHabit,
+  utcDay,
+} from '@/features/habits/habitService';
 import type { LocalWallet, LocalHabit } from '@/types/database';
 
 type DashboardScreenProps = {
@@ -50,8 +47,10 @@ export function DashboardScreen({ userId }: DashboardScreenProps) {
   const [quickLogVisible, setQuickLogVisible] = useState(false);
   const [completedHabitIds, setCompletedHabitIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [busyHabitId, setBusyHabitId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const today = nowUTC().split('T')[0]; // YYYY-MM-DD (UTC date)
+  const today = utcDay(nowUTC()); // YYYY-MM-DD (UTC date)
 
   const loadData = useCallback(() => {
     const userWallets = getWalletsLocal(userId);
@@ -71,49 +70,42 @@ export function DashboardScreen({ userId }: DashboardScreenProps) {
   }, [userId, today]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let active = true;
+    void (async () => {
+      try {
+        const { iso } = await getHabitTimestamp();
+        evaluateMissedHabits(userId, iso);
+      } catch (err) {
+        console.warn('[Dashboard] Evaluasi kebiasaan terlewat gagal:', err);
+      }
+      if (active) loadData();
+    })();
+    return () => { active = false; };
+  }, [loadData, userId]);
 
   const handleHabitToggle = useCallback(
-    (habitId: string) => {
+    async (habitId: string) => {
+      if (busyHabitId) return;
       const isCurrentlyCompleted = completedHabitIds.has(habitId);
-      const habit = habits.find((h) => h.id === habitId);
-      if (!habit) return;
+      if (!habits.some((h) => h.id === habitId)) return;
 
-      if (isCurrentlyCompleted) {
-        // Un-complete: hapus log dan kurangi streak
-        setCompletedHabitIds((prev) => {
-          const next = new Set(prev);
-          next.delete(habitId);
-          return next;
-        });
-      } else {
-        // Complete: buat habit_log dan tambahkan streak
-        const newCompleted = new Set(completedHabitIds);
-        newCompleted.add(habitId);
-        setCompletedHabitIds(newCompleted);
-
-        // Buat habit_log di SQLite lokal
-        const logId = crypto.randomUUID();
-        const now = nowUTC();
-        createHabitLogLocal({
-          id: logId,
-          habit_id: habitId,
-          user_id: userId,
-          completed_at: now,
-          is_missed: 0,
-          note: null,
-          is_synced: 0,
-        });
-
-        // Update streak habit
-        updateHabitLocal(habitId, {
-          streak_count: habit.streak_count + 1,
-          last_completed_at: now,
-        });
+      setBusyHabitId(habitId);
+      setError(null);
+      try {
+        const { iso } = await getHabitTimestamp();
+        if (isCurrentlyCompleted) {
+          uncompleteHabit(userId, habitId, iso);
+        } else {
+          completeHabit(userId, habitId, iso);
+        }
+        loadData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Gagal menyimpan kebiasaan');
+      } finally {
+        setBusyHabitId(null);
       }
     },
-    [userId, completedHabitIds, habits]
+    [busyHabitId, completedHabitIds, habits, loadData, userId]
   );
 
   const handleTransactionSaved = useCallback(() => {
@@ -171,9 +163,11 @@ export function DashboardScreen({ userId }: DashboardScreenProps) {
         <View style={styles.totalBalanceCard}>
           <Text style={styles.totalBalanceLabel}>Total Seluruh Dompet</Text>
           <Text style={styles.totalBalanceAmount}>
-            {formatIDRFromCents(totalBalance)}
+            {formatIDR(totalBalance)}
           </Text>
         </View>
+
+        {error && <Text style={styles.errorText}>{error}</Text>}
 
         {/* Daftar Kebiasaan Harian */}
         <View style={styles.sectionTitleRow}>
@@ -214,16 +208,6 @@ export function DashboardScreen({ userId }: DashboardScreenProps) {
 
 function formatWalletCount(count: number): string {
   return count > 0 ? count.toString() : '0';
-}
-
-function formatIDRFromCents(cents: number): string {
-  const rupiah = cents / 100;
-  return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(rupiah);
 }
 
 const styles = StyleSheet.create({
@@ -353,5 +337,11 @@ const styles = StyleSheet.create({
   loadingText: {
     fontSize: 16,
     color: '#6B7280',
+  },
+  errorText: {
+    color: '#B91C1C',
+    fontSize: 13,
+    marginHorizontal: 20,
+    marginBottom: 8,
   },
 });

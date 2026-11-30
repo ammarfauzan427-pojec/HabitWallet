@@ -5,7 +5,16 @@
  */
 
 import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
+
+// Notifikasi lokal tetap tampil saat aplikasi dibuka (SDK 58).
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: false,
+    shouldSetBadge: false,
+  }),
+});
 
 /**
  * Konfigurasi channel Android dipanggil SAAT RUNTIME (bukan saat modul di-import).
@@ -75,21 +84,34 @@ export async function scheduleHabitReminder(
   const hour = parseInt(hourStr, 10);
   const minute = parseInt(minuteStr, 10);
 
-  if (isNaN(hour) || isNaN(minute)) return;
+  if (
+    !/^\d{1,2}:\d{2}$/.test(time) ||
+    !Number.isInteger(hour) || !Number.isInteger(minute) ||
+    hour < 0 || hour > 23 || minute < 0 || minute > 59
+  ) {
+    console.warn('[Notifications] Jam pengingat tidak valid:', time);
+    return;
+  }
 
-  await Notifications.scheduleNotificationAsync({
-    content: {
-      title: '⏰ Pengingat Kebiasaan',
-      body: `Jangan lupa: ${habitName}`,
-      data: { habitId, type: 'habit_reminder' },
-    },
-    trigger: {
-      type: Notifications.SchedulableTriggerInputTypes.DAILY,
-      hour,
-      minute,
-      repeats: true,
-    } as any,
-  });
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: '⏰ Pengingat Kebiasaan',
+        body: `Jangan lupa: ${habitName.slice(0, 80)}`,
+        data: { habitId, type: 'habit_reminder' },
+      },
+      trigger: {
+        // SDK 58: DAILY sudah berulang; properti `repeats` tidak lagi dikenal.
+        type: Notifications.SchedulableTriggerInputTypes.DAILY,
+        hour,
+        minute,
+        channelId: 'habit-reminder',
+      },
+    });
+  } catch (error) {
+    // Kegagalan notifikasi tidak boleh menggagalcheck-in / onboarding.
+    console.warn('[Notifications] Gagal menjadwalkan pengingat:', error);
+  }
 }
 
 /**
@@ -103,20 +125,27 @@ export async function scheduleHabitTaxWarning(
   habitName: string,
   hoursBefore: number = 1
 ): Promise<void> {
+  if (!Number.isFinite(hoursBefore) || hoursBefore < 0 || hoursBefore > 24) return;
+
   const now = new Date();
   const triggerTime = new Date(now.getTime() + hoursBefore * 60 * 60 * 1000);
 
-  await Notifications.scheduleNotificationAsync({
-    content: {
-      title: '⚠️ Peringatan Habit Tax',
-      body: `Keb "${habitName}" belum dicatat. Habit Tax akan diterapkan jika terlewat hari ini.`,
-      data: { habitId, type: 'habit_tax_warning' },
-    },
-    trigger: {
-      type: Notifications.SchedulableTriggerInputTypes.DATE,
-      date: triggerTime,
-    } as any,
-  });
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: '⚠️ Peringatan Habit Tax',
+        body: `Keb "${habitName.slice(0, 60)}" belum dicatat. Habit Tax akan diterapkan jika terlewat.`,
+        data: { habitId, type: 'habit_tax_warning' },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        date: triggerTime,
+        channelId: 'habit-tax-warning',
+      },
+    });
+  } catch (error) {
+    console.warn('[Notifications] Gagal menjadwalkan peringatan:', error);
+  }
 }
 
 /**

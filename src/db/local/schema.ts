@@ -6,7 +6,10 @@
 
 import { SQLiteDatabase } from 'expo-sqlite';
 
-export const LOCAL_SCHEMA_VERSION = 1;
+// Satu sumber kebenaran untuk konversi uang. Jangan duplikasi implementasi di sini.
+export { toCents, fromCents } from '@/utils/money';
+
+export const LOCAL_SCHEMA_VERSION = 2;
 
 export const CREATE_TABLES_SQL = `
 -- Enable foreign keys
@@ -119,8 +122,24 @@ CREATE TABLE IF NOT EXISTS habit_finance_rules (
 );
 
 -- ============================================================================
+-- Outbox (antrean offline-first)
+-- Tabel ini WAJIB ada: semua helper create*/update* memanggil addToOutbox().
+-- Tanpa tabel ini, seeding onboarding gagal dengan "no such table: outbox".
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY NOT NULL,
+    table_name TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    retry_count INTEGER NOT NULL DEFAULT 0
+);
+
+-- ============================================================================
 -- Indexes for performance
 -- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_outbox_retry_created ON outbox(retry_count, created_at);
 CREATE INDEX IF NOT EXISTS idx_wallets_user_id ON wallets(user_id);
 CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);
 CREATE INDEX IF NOT EXISTS idx_transactions_wallet_id ON transactions(wallet_id);
@@ -173,21 +192,6 @@ export async function initializeLocalDatabase(db: SQLiteDatabase): Promise<void>
     );
 
     console.log('[LocalDB] Database initialized with schema version', LOCAL_SCHEMA_VERSION);
-}
-
-/**
- * Helper to convert NUMERIC(15,2) to integer cents for local storage
- */
-export function toCents(amount: number | string): number {
-    const num = typeof amount === 'string' ? parseFloat(amount) : amount;
-    return Math.round(num * 100);
-}
-
-/**
- * Helper to convert integer cents back to decimal string for display
- */
-export function fromCents(cents: number): string {
-    return (cents / 100).toFixed(2);
 }
 
 /**

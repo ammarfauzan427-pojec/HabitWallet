@@ -6,13 +6,11 @@
 
 import {
   supabase,
-  getCurrentUser,
   getCurrentSession,
   signOut,
   isSupabaseConfigured,
 } from '@/db/supabase/client';
 import { createUserLocal, getUserLocal, initLocalDatabase } from '@/db/local/database';
-import type { LocalUser } from '@/types/database';
 
 /** Mode autentikasi yang tersedia */
 export type AuthMode = 'guest' | 'authenticated';
@@ -173,7 +171,7 @@ export async function loginWithOAuth(provider: 'google' | 'apple' = 'google'): P
       mode: 'guest',
     };
   }
-  const { data, error } = await supabase.auth.signInWithOAuth({
+  const { error } = await supabase.auth.signInWithOAuth({
     provider,
     options: {
       redirectTo: `${process.env.EXPO_PUBLIC_SUPABASE_URL?.replace('.supabase.co', '') || 'exp://127.0.0.1:8081'}/auth/callback`,
@@ -211,11 +209,10 @@ export async function logout(): Promise<void> {
   }
 }
 
-/** Dapatkan user saat ini */
-export function getAuthUserId(): string | null {
-  const session = getCurrentSession();
-  // Sinkron — digunakan untuk pengecekan cepat
-  return null; // Diimplementasikan async di komponen yang memerlukan
+/** Dapatkan user saat ini (async). */
+export async function getAuthUserId(): Promise<string | null> {
+  const session = await getCurrentSession();
+  return session?.user.id ?? null;
 }
 
 /** Listener perubahan status auth */
