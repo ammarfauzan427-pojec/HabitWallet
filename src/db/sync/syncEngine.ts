@@ -7,7 +7,7 @@
  * - Konflik: last-write-wins berdasarkan updated_at (UTC)
  */
 
-import { supabase } from '@/db/supabase/client';
+import { supabase, isSupabaseConfigured } from '@/db/supabase/client';
 import {
   getPendingOutbox,
   addToOutbox,
@@ -74,6 +74,10 @@ export function setOnlineStatus(isOnline: boolean) {
 /** Jalankan sinkronisasi penuh (push + pull) */
 export async function syncAll(userId: string): Promise<void> {
   if (syncStatus.isSyncing) return
+  if (!isSupabaseConfigured) {
+    updateStatus({ error: 'Supabase belum dikonfigurasi — data tetap tersimpan lokal' })
+    return
+  }
   if (!syncStatus.isOnline) {
     updateStatus({ error: 'Tidak ada koneksi internet' })
     return

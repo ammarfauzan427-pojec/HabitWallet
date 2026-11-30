@@ -2,11 +2,15 @@
  * App.tsx — Entry point HabitWallet
  * Mengelola alur: Auth → Onboarding → Dashboard
  * Tahap 2+: Autentikasi, Onboarding, Dompet, Quick-Log
+ *
+ * Catatan startup: semua inisialisasi async dibungkus try/catch agar kegagalan
+ * SQLite / notifikasi tidak membuat aplikasi force close. Error UI ditangkap
+ * oleh ErrorBoundary global.
  */
 
 import { StatusBar } from 'expo-status-bar';
 import { useState, useEffect } from 'react';
-import { SafeAreaView } from 'react-native';
+import { SafeAreaView, ScrollView, Text } from 'react-native';
 import { AuthProvider, useAuth } from './src/features/auth/AuthProvider';
 import { LoginScreen } from './src/features/auth/LoginScreen';
 import { OnboardingScreen } from './src/features/auth/OnboardingScreen';
@@ -14,6 +18,7 @@ import { DashboardScreen } from './src/features/dashboard/DashboardScreen';
 import { WalletListScreen } from './src/features/wallets/WalletListScreen';
 import { WalletTransferScreen } from './src/features/wallets/WalletTransferScreen';
 import { AnalyticsScreen } from './src/features/analytics/AnalyticsScreen';
+import { ErrorBoundary } from './src/components/ErrorBoundary';
 import { initLocalDatabase } from './src/db/local/database';
 import {
   requestNotificationPermissions,
@@ -23,34 +28,66 @@ import {
 
 type RootScreen = 'loading' | 'auth' | 'onboarding' | 'dashboard' | 'wallets' | 'transfer' | 'analytics';
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export default function App() {
   const [screen, setScreen] = useState<RootScreen>('loading');
   const [initialized, setInitialized] = useState(false);
+  const [startupError, setStartupError] = useState<string | null>(null);
 
   useEffect(() => {
+    let mounted = true;
+    const subscriptions: Array<{ remove: () => void }> = [];
+
     async function bootstrap() {
-      await initLocalDatabase();
-      await requestNotificationPermissions();
+      try {
+        await initLocalDatabase();
+      } catch (error) {
+        console.error('[App] Gagal inisialisasi database lokal:', error);
+        if (mounted) setStartupError(`SQLite: ${errorMessage(error)}`);
+      }
 
-      // Handler notifikasi ditekan
-      onNotificationPress((response) => {
-        const data = response.notification.request.content.data as Record<string, unknown> | undefined;
-        const habitId = data?.habitId;
-        const type = data?.type;
-        if (type === 'habit_reminder' && habitId) {
-          // Arahkan ke layar kebiasaan (akan diimplementasikan navigasi penuh)
-          console.log('[Notifikasi] Buka kebiasaan:', habitId);
+      try {
+        await requestNotificationPermissions();
+
+        subscriptions.push(
+          onNotificationPress((response) => {
+            const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+            const habitId = data?.habitId;
+            const type = data?.type;
+            if (type === 'habit_reminder' && habitId) {
+              // Arahkan ke layar kebiasaan (navigasi penuh menyusul)
+              console.log('[Notifikasi] Buka kebiasaan:', habitId);
+            }
+          })
+        );
+
+        subscriptions.push(
+          onNotificationReceived((notification) => {
+            console.log('[Notifikasi] Diterima:', notification.request.content.title);
+          })
+        );
+      } catch (error) {
+        // Notifikasi gagal ≠ aplikasi gagal. Mode offline tetap berjalan.
+        console.warn('[App] Gagal menyiapkan notifikasi:', error);
+        if (mounted) {
+          setStartupError((prev) =>
+            prev ? prev : `Notifikasi: ${errorMessage(error)}`
+          );
         }
-      });
-
-      // Handler notifikasi diterima di latar depan
-      onNotificationReceived((notification) => {
-        console.log('[Notifikasi] Diterima:', notification.request.content.title);
-      });
-
-      setInitialized(true);
+      } finally {
+        if (mounted) setInitialized(true);
+      }
     }
+
     bootstrap();
+
+    return () => {
+      mounted = false;
+      subscriptions.forEach((subscription) => subscription.remove());
+    };
   }, []);
 
   if (!initialized) {
@@ -62,18 +99,22 @@ export default function App() {
   }
 
   return (
-    <AuthProvider>
-      <RootNavigator screen={screen} setScreen={setScreen} />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <RootNavigator screen={screen} setScreen={setScreen} startupError={startupError} />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 
 function RootNavigator({
   screen,
   setScreen,
+  startupError,
 }: {
   screen: RootScreen;
   setScreen: (s: RootScreen) => void;
+  startupError: string | null;
 }) {
   const { userId, mode, loading, isAuthenticated } = useAuth();
   const [hasOnboarded, setHasOnboarded] = useState<boolean | null>(null);
@@ -87,6 +128,18 @@ function RootNavigator({
     setHasOnboarded(true);
   }, [loading, userId]);
 
+  // Pindahkan perubahan screen ke effect — jangan call setState saat render.
+  useEffect(() => {
+    if (loading || !userId || hasOnboarded === null) return;
+    if (screen !== 'loading') return;
+
+    if (isAuthenticated || mode === 'guest') {
+      setScreen('onboarding');
+    } else {
+      setScreen('auth');
+    }
+  }, [loading, userId, hasOnboarded, isAuthenticated, mode, screen, setScreen]);
+
   if (loading || !userId || hasOnboarded === null) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
@@ -95,31 +148,43 @@ function RootNavigator({
     );
   }
 
-  if (!isAuthenticated && mode === 'guest') {
-    // Mode tamu — lanjut langsung ke onboarding atau dashboard
-    if (screen === 'loading') {
-      setScreen('onboarding');
-    }
-  } else if (isAuthenticated) {
-    if (screen === 'loading') {
-      setScreen('onboarding');
-    }
-  }
-
+  let content;
   switch (screen) {
     case 'auth':
-      return <LoginScreen />;
+      content = <LoginScreen />;
+      break;
     case 'onboarding':
-      return <OnboardingScreen onComplete={(uid) => setScreen('dashboard')} />;
+      content = <OnboardingScreen onComplete={() => setScreen('dashboard')} />;
+      break;
     case 'dashboard':
-      return <DashboardScreen userId={userId} />;
+      content = <DashboardScreen userId={userId} />;
+      break;
     case 'wallets':
-      return <WalletListScreen userId={userId} />;
+      content = <WalletListScreen userId={userId} />;
+      break;
     case 'transfer':
-      return <WalletTransferScreen userId={userId} />;
+      content = <WalletTransferScreen userId={userId} />;
+      break;
     case 'analytics':
-      return <AnalyticsScreen userId={userId} />;
+      content = <AnalyticsScreen userId={userId} />;
+      break;
     default:
-      return <LoginScreen />;
+      content = <LoginScreen />;
   }
+
+  // Tampilkan jejak error startup (jika ada) tanpa menutup aplikasi.
+  if (startupError) {
+    return (
+      <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
+        <ScrollView style={{ maxHeight: 160, backgroundColor: '#FEF2F2' }}>
+          <Text style={{ color: '#991B1B', padding: 12, fontSize: 12 }}>
+            Startup: {startupError}
+          </Text>
+        </ScrollView>
+        {content}
+      </SafeAreaView>
+    );
+  }
+
+  return content;
 }

@@ -3,26 +3,44 @@
  * Uses Expo-compatible Supabase client
  */
 
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { Platform } from 'react-native';
 
-// Supabase URL and Anon Key from environment variables
+// Supabase URL and Anon Key from environment variables (inlined by Expo at build time)
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
 
-if (!supabaseUrl || !supabaseAnonKey) {
+/**
+ * True hanya jika kedua env var tersedia di bundle/build.
+ * Saat false, aplikasi tetap berjalan dalam Mode Tamu (offline-first) tanpa
+ * melempar exception saat modul di-import.
+ */
+export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+
+if (!isSupabaseConfigured) {
   console.warn(
-    '[Supabase] Missing EXPO_PUBLIC_SUPABASE_URL or EXPO_PUBLIC_SUPABASE_ANON_KEY. ' +
-    'Make sure .env file exists with these values.'
+    '[Supabase] EXPO_PUBLIC_SUPABASE_URL / EXPO_PUBLIC_SUPABASE_ANON_KEY tidak tersedia. ' +
+    'Berjalan dalam Mode Tamu (offline-first). Set env var di EAS lalu build ulang untuk sinkronisasi.'
   );
 }
+
+/**
+ * Placeholder yang VALID secara sintaks agar `createClient` tidak melempar error
+ * saat startup. Tidak digunakan untuk request nyata — semua akses remote dijaga
+ * oleh `isSupabaseConfigured`.
+ */
+const OFFLINE_URL = 'http://127.0.0.1:54321';
+const OFFLINE_KEY = 'offline-mode-placeholder-key';
 
 /**
  * Supabase client instance
  * Uses localStorage for session persistence on web
  * Uses SecureStore on native (via expo-secure-store adapter if needed)
  */
-export const supabase = createClient(supabaseUrl || '', supabaseAnonKey || '', {
+export const supabase: SupabaseClient = createClient(
+  supabaseUrl || OFFLINE_URL,
+  supabaseAnonKey || OFFLINE_KEY,
+  {
   auth: {
     // For Expo, we need to handle storage differently
     storage: Platform.OS === 'web' ? undefined : {
@@ -70,6 +88,7 @@ export const supabase = createClient(supabaseUrl || '', supabaseAnonKey || '', {
 
 /** Get current authenticated user */
 export async function getCurrentUser() {
+  if (!isSupabaseConfigured) return null;
   const { data: { user }, error } = await supabase.auth.getUser();
   if (error) {
     console.error('[Supabase] Error getting user:', error.message);
@@ -80,6 +99,7 @@ export async function getCurrentUser() {
 
 /** Get current session */
 export async function getCurrentSession() {
+  if (!isSupabaseConfigured) return null;
   const { data: { session }, error } = await supabase.auth.getSession();
   if (error) {
     console.error('[Supabase] Error getting session:', error.message);
@@ -90,6 +110,7 @@ export async function getCurrentSession() {
 
 /** Sign out current user */
 export async function signOut() {
+  if (!isSupabaseConfigured) return;
   const { error } = await supabase.auth.signOut();
   if (error) {
     console.error('[Supabase] Error signing out:', error.message);
@@ -98,7 +119,12 @@ export async function signOut() {
 }
 
 /** Listen to auth state changes */
-export function onAuthStateChange(callback: (event: string, session: unknown) => void) {
+export function onAuthStateChange(
+  callback: (event: string, session: unknown) => void
+): { unsubscribe: () => void } {
+  if (!isSupabaseConfigured) {
+    return { unsubscribe: () => {} };
+  }
   const { data: { subscription } } = supabase.auth.onAuthStateChange(callback);
   return subscription;
 }
@@ -132,7 +158,10 @@ export function subscribeToTable<T>(
   table: keyof typeof tables,
   filter: string,
   callback: (payload: { new: T; old: T; eventType: 'INSERT' | 'UPDATE' | 'DELETE' }) => void
-) {
+): () => void {
+  if (!isSupabaseConfigured) {
+    return () => {};
+  }
   const channel = supabase
     .channel(`${table}_changes`)
     .on(
@@ -167,6 +196,9 @@ export async function invokeEdgeFunction<T = unknown>(
   body: Record<string, unknown> = {},
   options: { headers?: Record<string, string> } = {}
 ): Promise<T> {
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase belum dikonfigurasi — fitur ini butuh koneksi online');
+  }
   const { data, error } = await supabase.functions.invoke<T>(functionName, {
     body,
     headers: options.headers,

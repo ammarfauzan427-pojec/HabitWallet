@@ -4,12 +4,21 @@
  * API key hanya di Edge Functions/server — klien hanya pakai supabase anon key dari .env
  */
 
-import { supabase, getCurrentUser, getCurrentSession, signOut } from '@/db/supabase/client';
+import {
+  supabase,
+  getCurrentUser,
+  getCurrentSession,
+  signOut,
+  isSupabaseConfigured,
+} from '@/db/supabase/client';
 import { createUserLocal, getUserLocal, initLocalDatabase } from '@/db/local/database';
 import type { LocalUser } from '@/types/database';
 
 /** Mode autentikasi yang tersedia */
 export type AuthMode = 'guest' | 'authenticated';
+
+/** ID user tamu — dipakai juga sebagai fallback jika inisialisasi gagal */
+export const GUEST_USER_ID = 'guest-00000000-0000-0000-0000-000000000000';
 
 /** Hasil autentikasi */
 export interface AuthResult {
@@ -21,35 +30,52 @@ export interface AuthResult {
 
 /** Inisialisasi autentikasi saat aplikasi dibuka */
 export async function initializeAuth(): Promise<AuthResult> {
-  // Pastikan SQLite lokal sudah siap
-  await initLocalDatabase();
+  try {
+    // Pastikan SQLite lokal sudah siap
+    await initLocalDatabase();
 
-  // Cek apakah ada sesi Supabase yang aktif
-  const session = await getCurrentSession();
-  if (session?.user) {
-    const userId = session.user.id;
-    // Pastikan user ada di SQLite lokal (sync)
-    let localUser = getUserLocal(userId);
-    if (!localUser) {
-      createUserLocal({
-        id: userId,
-        email: session.user.email || '',
-        full_name: session.user.user_metadata?.full_name || null,
-        avatar_url: session.user.user_metadata?.avatar_url || null,
-        is_synced: 1,
-      });
+    // Jika env var tidak ada, langsung ke mode Tamu tanpa menyentuh jaringan.
+    if (!isSupabaseConfigured) {
+      const guestUserId = await getOrCreateGuestUser();
+      return { success: true, userId: guestUserId, error: null, mode: 'guest' };
     }
-    return { success: true, userId, error: null, mode: 'authenticated' };
-  }
 
-  // Tidak ada sesi — fallback ke mode Tamu (offline-first)
-  const guestUserId = await getOrCreateGuestUser();
-  return { success: true, userId: guestUserId, error: null, mode: 'guest' };
+    // Cek apakah ada sesi Supabase yang aktif
+    const session = await getCurrentSession();
+    if (session?.user) {
+      const userId = session.user.id;
+      // Pastikan user ada di SQLite lokal (sync)
+      let localUser = getUserLocal(userId);
+      if (!localUser) {
+        createUserLocal({
+          id: userId,
+          email: session.user.email || '',
+          full_name: session.user.user_metadata?.full_name || null,
+          avatar_url: session.user.user_metadata?.avatar_url || null,
+          is_synced: 1,
+        });
+      }
+      return { success: true, userId, error: null, mode: 'authenticated' };
+    }
+
+    // Tidak ada sesi — fallback ke mode Tamu (offline-first)
+    const guestUserId = await getOrCreateGuestUser();
+    return { success: true, userId: guestUserId, error: null, mode: 'guest' };
+  } catch (error) {
+    // Kegagalan apa pun saat startup TIDAK boleh menghentikan aplikasi.
+    console.error('[Auth] Fallback ke mode Tamu:', error);
+    return {
+      success: true,
+      userId: GUEST_USER_ID,
+      error: error instanceof Error ? error.message : String(error),
+      mode: 'guest',
+    };
+  }
 }
 
 /** Ambil atau buat user Tamu di SQLite lokal */
 async function getOrCreateGuestUser(): Promise<string> {
-  const guestId = 'guest-00000000-0000-0000-0000-000000000000';
+  const guestId = GUEST_USER_ID;
   let user = getUserLocal(guestId);
   if (!user) {
     createUserLocal({
@@ -68,6 +94,14 @@ export async function loginWithEmail(
   email: string,
   password: string
 ): Promise<AuthResult> {
+  if (!isSupabaseConfigured) {
+    return {
+      success: false,
+      userId: null,
+      error: 'Supabase belum dikonfigurasi di build ini',
+      mode: 'guest',
+    };
+  }
   const { data, error } = await supabase.auth.signInWithPassword({
     email,
     password,
@@ -96,6 +130,14 @@ export async function registerWithEmail(
   password: string,
   fullName: string
 ): Promise<AuthResult> {
+  if (!isSupabaseConfigured) {
+    return {
+      success: false,
+      userId: null,
+      error: 'Supabase belum dikonfigurasi di build ini',
+      mode: 'guest',
+    };
+  }
   const { data, error } = await supabase.auth.signUp({
     email,
     password,
@@ -123,6 +165,14 @@ export async function registerWithEmail(
 
 /** Login dengan OAuth (Google) */
 export async function loginWithOAuth(provider: 'google' | 'apple' = 'google'): Promise<AuthResult> {
+  if (!isSupabaseConfigured) {
+    return {
+      success: false,
+      userId: null,
+      error: 'Supabase belum dikonfigurasi di build ini',
+      mode: 'guest',
+    };
+  }
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider,
     options: {
@@ -169,7 +219,12 @@ export function getAuthUserId(): string | null {
 }
 
 /** Listener perubahan status auth */
-export function onAuthStateChange(callback: (userId: string | null, mode: AuthMode) => void) {
+export function onAuthStateChange(
+  callback: (userId: string | null, mode: AuthMode) => void
+): { unsubscribe: () => void } {
+  if (!isSupabaseConfigured) {
+    return { unsubscribe: () => {} };
+  }
   const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
     if (session?.user) {
       callback(session.user.id, 'authenticated');

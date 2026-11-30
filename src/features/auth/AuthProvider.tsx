@@ -4,7 +4,12 @@
  */
 
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { initializeAuth, onAuthStateChange, AuthMode } from './authService';
+import {
+  initializeAuth,
+  onAuthStateChange,
+  AuthMode,
+  GUEST_USER_ID,
+} from './authService';
 
 interface AuthContextType {
   userId: string | null;
@@ -28,11 +33,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let mounted = true;
 
     async function bootstrap() {
-      const result = await initializeAuth();
-      if (mounted) {
-        setUserId(result.userId);
-        setMode(result.mode);
-        setLoading(false);
+      try {
+        const result = await initializeAuth();
+        if (mounted) {
+          setUserId(result.userId);
+          setMode(result.mode);
+        }
+      } catch (error) {
+        // Lapisan terakhir: tetap masuk Mode Tamu walau init gagal.
+        console.error('[AuthProvider] Fallback mode tamu:', error);
+        if (mounted) {
+          setUserId(GUEST_USER_ID);
+          setMode('guest');
+        }
+      } finally {
+        if (mounted) setLoading(false);
       }
     }
 

@@ -7,40 +7,56 @@
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
-// Konfigurasi notifikasi untuk Android (channel)
-Notifications.setNotificationChannelAsync('habit-reminder', {
-  name: 'Pengingat Kebiasaan',
-  importance: Notifications.AndroidImportance.HIGH,
-  vibrationPattern: [0, 250, 250, 250],
-  lightColor: '#2563EB',
-});
+/**
+ * Konfigurasi channel Android dipanggil SAAT RUNTIME (bukan saat modul di-import).
+ * Memanggil API native di top-level bisa melempar saat startup, terutama di build rilis.
+ */
+export async function configureNotificationChannels(): Promise<void> {
+  try {
+    await Notifications.setNotificationChannelAsync('habit-reminder', {
+      name: 'Pengingat Kebiasaan',
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 250, 250, 250],
+      lightColor: '#2563EB',
+    });
 
-Notifications.setNotificationChannelAsync('habit-tax-warning', {
-  name: 'Peringatan Habit Tax',
-  importance: Notifications.AndroidImportance.HIGH,
-  vibrationPattern: [0, 500, 250, 500],
-  lightColor: '#DC2626',
-});
+    await Notifications.setNotificationChannelAsync('habit-tax-warning', {
+      name: 'Peringatan Habit Tax',
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 500, 250, 500],
+      lightColor: '#DC2626',
+    });
+  } catch (error) {
+    console.warn('[Notifications] Gagal membuat channel:', error);
+  }
+}
 
 /**
  * Izin notifikasi (panggil saat aplikasi dimulai)
  */
 export async function requestNotificationPermissions(): Promise<boolean> {
-  const { status: existingStatus } =
-    await Notifications.getPermissionsAsync();
-  let finalStatus = existingStatus;
+  await configureNotificationChannels();
 
-  if (finalStatus !== 'granted') {
-    const { status } = await Notifications.requestPermissionsAsync();
-    finalStatus = status;
-  }
+  try {
+    const { status: existingStatus } =
+      await Notifications.getPermissionsAsync();
+    let finalStatus = existingStatus;
 
-  if (finalStatus !== 'granted') {
-    console.warn('[Notifications] Izin notifikasi tidak diberikan');
+    if (finalStatus !== 'granted') {
+      const { status } = await Notifications.requestPermissionsAsync();
+      finalStatus = status;
+    }
+
+    if (finalStatus !== 'granted') {
+      console.warn('[Notifications] Izin notifikasi tidak diberikan');
+      return false;
+    }
+
+    return true;
+  } catch (error) {
+    console.warn('[Notifications] Gagal meminta izin notifikasi:', error);
     return false;
   }
-
-  return true;
 }
 
 /**

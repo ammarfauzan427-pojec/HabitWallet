@@ -94,9 +94,11 @@ CREATE TABLE IF NOT EXISTS habit_logs (
     note TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    is_synced INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (habit_id, date(completed_at)) -- one log per habit per day (local date)
+    is_synced INTEGER NOT NULL DEFAULT 0
 );
+-- Constraint "satu log per hari" dibuat sebagai expression index di bawah.
+-- SQLite TIDAK mengizinkan ekspresi seperti date(completed_at) di dalam
+-- table constraint UNIQUE, dan kesalahan ini menggagalkan CREATE TABLE saat startup.
 
 -- ============================================================================
 -- habit_finance_rules table
@@ -150,16 +152,18 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
  * Initialize the local SQLite database with all tables
  */
 export async function initializeLocalDatabase(db: SQLiteDatabase): Promise<void> {
-    // Execute all CREATE statements
-    const statements = CREATE_TABLES_SQL
-        .split(';')
-        .map(s => s.trim())
-        .filter(s => s.length > 0 && !s.startsWith('--'));
+    // execAsync menjalankan seluruh statement sekaligus (termasuk PRAGMA & komentar).
+    // Pendekatan lama memecah berdasarkan ';' sehingga PRAGMA pertama terlewat.
+    await db.execAsync(CREATE_TABLES_SQL);
 
-    for (const stmt of statements) {
-        if (stmt.trim()) {
-            await db.execAsync(stmt);
-        }
+    // Jika database lama memiliki duplikat log per hari, index gagal dibuat.
+    // Jangan sampai menggagalkan startup — aplikasi tetap bisa dipakai offline.
+    try {
+        await db.execAsync(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_habit_logs_habit_day ON habit_logs(habit_id, date(completed_at))'
+        );
+    } catch (error) {
+        console.warn('[LocalDB] Gagal membuat index unik habit_logs:', error);
     }
 
     // Set initial schema version

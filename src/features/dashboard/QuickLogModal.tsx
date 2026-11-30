@@ -30,7 +30,7 @@ import {
 } from '@/db/local/database';
 import { TransactionType, LocalWallet } from '@/types/database';
 import { toCents, fromCents, formatIDR, isValidAmount } from '@/utils/money';
-import { supabase } from '@/db/supabase/client';
+import { supabase, isSupabaseConfigured } from '@/db/supabase/client';
 
 type QuickLogModalProps = {
   visible: boolean;
@@ -112,6 +112,11 @@ export function QuickLogModal({
     }
     if (!isOnline) {
       setError('Mode offline — gunakan input manual');
+      return;
+    }
+
+    if (!isSupabaseConfigured) {
+      setError('Mode offline — Supabase belum dikonfigurasi, gunakan input manual');
       return;
     }
 
