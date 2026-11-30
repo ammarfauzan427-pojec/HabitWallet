@@ -1,0 +1,194 @@
+/**
+ * Local SQLite Schema for HabitWallet
+ * Mirrors Supabase schema exactly for offline-first sync
+ * Uses expo-sqlite (SQLite WebAssembly)
+ */
+
+import { SQLiteDatabase } from 'expo-sqlite';
+
+export const LOCAL_SCHEMA_VERSION = 1;
+
+export const CREATE_TABLES_SQL = `
+-- Enable foreign keys
+PRAGMA foreign_keys = ON;
+
+-- ============================================================================
+-- users table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY NOT NULL, -- UUID as TEXT
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT,
+    avatar_url TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')), -- ISO8601 UTC
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0 -- 0 = false, 1 = true
+);
+
+-- ============================================================================
+-- wallets table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS wallets (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('cash', 'bank', 'ewallet', 'other')),
+    currency TEXT NOT NULL DEFAULT 'IDR',
+    balance_cents INTEGER NOT NULL DEFAULT 0, -- Store as integer cents (sen) to avoid float issues
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0
+);
+
+-- ============================================================================
+-- transactions table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS transactions (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    wallet_id TEXT NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+    habit_id TEXT REFERENCES habits(id) ON DELETE SET NULL,
+    type TEXT NOT NULL CHECK (type IN ('income', 'expense', 'habit_tax', 'habit_reward', 'transfer')),
+    category TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0), -- Store as integer cents
+    description TEXT,
+    transaction_date TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0
+);
+
+-- ============================================================================
+-- habits table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS habits (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    wallet_id TEXT REFERENCES wallets(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    frequency_type TEXT NOT NULL CHECK (frequency_type IN ('daily', 'weekly', 'monthly', 'custom')),
+    frequency_config TEXT NOT NULL DEFAULT '{}', -- JSON as TEXT
+    target_count INTEGER NOT NULL DEFAULT 1,
+    streak_count INTEGER NOT NULL DEFAULT 0,
+    longest_streak INTEGER NOT NULL DEFAULT 0,
+    last_completed_at TEXT, -- ISO8601 UTC
+    is_active INTEGER NOT NULL DEFAULT 1,
+    reminder_time TEXT, -- HH:MM format local time
+    reminder_enabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0
+);
+
+-- ============================================================================
+-- habit_logs table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS habit_logs (
+    id TEXT PRIMARY KEY NOT NULL,
+    habit_id TEXT NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    completed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_missed INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (habit_id, date(completed_at)) -- one log per habit per day (local date)
+);
+
+-- ============================================================================
+-- habit_finance_rules table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS habit_finance_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    habit_id TEXT NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+    rule_type TEXT NOT NULL CHECK (rule_type IN ('tax_on_miss', 'reward_on_complete', 'reward_on_streak')),
+    trigger_condition TEXT NOT NULL DEFAULT '{}', -- JSON as TEXT
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0), -- Store as integer cents
+    wallet_id TEXT NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+    category TEXT NOT NULL DEFAULT 'habit',
+    description TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    is_synced INTEGER NOT NULL DEFAULT 0
+);
+
+-- ============================================================================
+-- Indexes for performance
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_wallets_user_id ON wallets(user_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_wallet_id ON transactions(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_habit_id ON transactions(habit_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(transaction_date);
+CREATE INDEX IF NOT EXISTS idx_habits_user_id ON habits(user_id);
+CREATE INDEX IF NOT EXISTS idx_habits_wallet_id ON habits(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_habit_logs_habit_id ON habit_logs(habit_id);
+CREATE INDEX IF NOT EXISTS idx_habit_logs_user_id ON habit_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_habit_logs_completed_at ON habit_logs(completed_at);
+CREATE INDEX IF NOT EXISTS idx_habit_finance_rules_habit_id ON habit_finance_rules(habit_id);
+
+-- ============================================================================
+-- Sync metadata table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS sync_metadata (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ============================================================================
+-- Triggers for updated_at (SQLite doesn't have native triggers for this easily,
+-- so we'll handle updated_at in application code)
+-- ============================================================================
+`;
+
+/**
+ * Initialize the local SQLite database with all tables
+ */
+export async function initializeLocalDatabase(db: SQLiteDatabase): Promise<void> {
+    // Execute all CREATE statements
+    const statements = CREATE_TABLES_SQL
+        .split(';')
+        .map(s => s.trim())
+        .filter(s => s.length > 0 && !s.startsWith('--'));
+
+    for (const stmt of statements) {
+        if (stmt.trim()) {
+            await db.execAsync(stmt);
+        }
+    }
+
+    // Set initial schema version
+    await db.runAsync(
+        'INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)',
+        ['schema_version', LOCAL_SCHEMA_VERSION.toString()]
+    );
+
+    console.log('[LocalDB] Database initialized with schema version', LOCAL_SCHEMA_VERSION);
+}
+
+/**
+ * Helper to convert NUMERIC(15,2) to integer cents for local storage
+ */
+export function toCents(amount: number | string): number {
+    const num = typeof amount === 'string' ? parseFloat(amount) : amount;
+    return Math.round(num * 100);
+}
+
+/**
+ * Helper to convert integer cents back to decimal string for display
+ */
+export function fromCents(cents: number): string {
+    return (cents / 100).toFixed(2);
+}
+
+/**
+ * Helper to get current UTC timestamp as ISO string
+ */
+export function nowUTC(): string {
+    return new Date().toISOString();
+}
