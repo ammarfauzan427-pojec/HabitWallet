@@ -3,7 +3,7 @@
  * Uses expo-sqlite for offline-first data storage
  */
 
-import { openDatabaseSync, SQLiteDatabase } from 'expo-sqlite';
+import { openDatabaseSync, SQLiteDatabase, SQLiteBindValue } from 'expo-sqlite';
 import {
   initializeLocalDatabase,
   CREATE_TABLES_SQL,
@@ -65,35 +65,35 @@ export function closeLocalDatabase(): void {
 // ============================================================================
 
 /** Execute a SELECT query and return all rows */
-export function queryAll<T>(sql: string, params: unknown[] = []): T[] {
+export function queryAll<T>(sql: string, params: SQLiteBindValue[] = []): T[] {
   const db = getLocalDatabase();
   return db.getAllSync(sql, params) as T[];
 }
 
 /** Execute a SELECT query and return first row */
-export function queryFirst<T>(sql: string, params: unknown[] = []): T | null {
+export function queryFirst<T>(sql: string, params: SQLiteBindValue[] = []): T | null {
   const db = getLocalDatabase();
   return db.getFirstSync(sql, params) as T | null;
 }
 
 /** Execute INSERT/UPDATE/DELETE and return changes count */
-export function execute(sql: string, params: unknown[] = []): number {
+export function execute(sql: string, params: SQLiteBindValue[] = []): number {
   const db = getLocalDatabase();
   const result = db.runSync(sql, params);
   return result.changes;
 }
 
 /** Execute INSERT and return last insert row ID */
-export function insert(sql: string, params: unknown[] = []): string | number {
+export function insert(sql: string, params: SQLiteBindValue[] = []): string | number {
   const db = getLocalDatabase();
   const result = db.runSync(sql, params);
   return result.lastInsertRowId;
 }
 
 /** Execute multiple statements in a transaction */
-export function transaction<T>(fn: (db: SQLiteDatabase) => T): T {
+export function transaction<T>(fn: () => T): T {
   const db = getLocalDatabase();
-  return db.withTransactionSync(fn);
+  return db.withTransactionSync(fn as () => void) as unknown as T;
 }
 
 // ============================================================================
@@ -132,7 +132,7 @@ export function getSchemaVersion(): number {
 // Outbox for Offline-First Sync
 // ============================================================================
 
-export interface OutboxEntry {
+interface OutboxEntry {
   id: string;
   table_name: string;
   record_id: string;
@@ -205,7 +205,7 @@ export function updateUserLocal(id: string, updates: Partial<LocalUser>): void {
   const values = fields.map(f => (updates as Record<string, unknown>)[f]);
   values.push(nowUTC(), id);
 
-  execute(`UPDATE users SET ${setClause}, updated_at = ? WHERE id = ?`, values);
+  execute(`UPDATE users SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
   addToOutbox('users', id, 'UPDATE', { id, ...updates });
 }
 
@@ -250,7 +250,7 @@ export function updateWalletLocal(id: string, updates: Partial<LocalWallet>): vo
   const values = fields.map(f => (updates as Record<string, unknown>)[f]);
   values.push(nowUTC(), id);
 
-  execute(`UPDATE wallets SET ${setClause}, updated_at = ? WHERE id = ?`, values);
+  execute(`UPDATE wallets SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
   addToOutbox('wallets', id, 'UPDATE', { id, ...updates });
 }
 
@@ -291,7 +291,7 @@ export function getTransactionsLocal(
   options: { walletId?: string; startDate?: string; endDate?: string; limit?: number } = {}
 ): LocalTransaction[] {
   let sql = 'SELECT * FROM transactions WHERE user_id = ?';
-  const params: unknown[] = [userId];
+  const params: SQLiteBindValue[] = [userId];
 
   if (options.walletId) {
     sql += ' AND wallet_id = ?';
@@ -326,7 +326,7 @@ export function updateTransactionLocal(id: string, updates: Partial<LocalTransac
   const values = fields.map(f => (updates as Record<string, unknown>)[f]);
   values.push(nowUTC(), id);
 
-  execute(`UPDATE transactions SET ${setClause}, updated_at = ? WHERE id = ?`, values);
+  execute(`UPDATE transactions SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
   addToOutbox('transactions', id, 'UPDATE', { id, ...updates });
 }
 
@@ -371,7 +371,7 @@ export function createHabitLocal(habit: Omit<LocalHabit, 'created_at' | 'updated
 
 export function getHabitsLocal(userId: string, activeOnly = true): LocalHabit[] {
   let sql = 'SELECT * FROM habits WHERE user_id = ?';
-  const params: unknown[] = [userId];
+  const params: SQLiteBindValue[] = [userId];
 
   if (activeOnly) {
     sql += ' AND is_active = 1';
@@ -393,7 +393,7 @@ export function updateHabitLocal(id: string, updates: Partial<LocalHabit>): void
   const values = fields.map(f => (updates as Record<string, unknown>)[f]);
   values.push(nowUTC(), id);
 
-  execute(`UPDATE habits SET ${setClause}, updated_at = ? WHERE id = ?`, values);
+  execute(`UPDATE habits SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
   addToOutbox('habits', id, 'UPDATE', { id, ...updates });
 }
 
@@ -431,7 +431,7 @@ export function getHabitLogsLocal(
   options: { startDate?: string; endDate?: string; limit?: number } = {}
 ): LocalHabitLog[] {
   let sql = 'SELECT * FROM habit_logs WHERE habit_id = ?';
-  const params: unknown[] = [habitId];
+  const params: SQLiteBindValue[] = [habitId];
 
   if (options.startDate) {
     sql += ' AND date(completed_at) >= date(?)';
@@ -512,7 +512,7 @@ export function updateHabitFinanceRuleLocal(id: string, updates: Partial<LocalHa
   const values = fields.map(f => (updates as Record<string, unknown>)[f]);
   values.push(nowUTC(), id);
 
-  execute(`UPDATE habit_finance_rules SET ${setClause}, updated_at = ? WHERE id = ?`, values);
+  execute(`UPDATE habit_finance_rules SET ${setClause}, updated_at = ? WHERE id = ?`, values as SQLiteBindValue[]);
   addToOutbox('habit_finance_rules', id, 'UPDATE', { id, ...updates });
 }
 

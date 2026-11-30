@@ -144,7 +144,7 @@ export function subscribeToTable<T>(
         filter,
       },
       (payload) => {
-        callback(payload as { new: T; old: T; eventType: 'INSERT' | 'UPDATE' | 'DELETE' });
+        callback(payload as unknown as { new: T; old: T; eventType: 'INSERT' | 'UPDATE' | 'DELETE' });
       }
     )
     .subscribe();
