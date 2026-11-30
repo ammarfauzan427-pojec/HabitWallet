@@ -1,0 +1,1 @@
+// Minimal jest setup for HabitWallet
